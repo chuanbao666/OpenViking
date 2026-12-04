@@ -17,6 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.exceptions import ExceptionMiddleware
 
 from openviking.observability.http_error_context import capture_public_http_error
+from openviking.observability.log_safety import safe_exception_frames
 from openviking.server.config import (
     ServerConfig,
     load_bot_gateway_token,
@@ -247,7 +248,16 @@ def create_app(
         runtime = ServerRuntime(app, service, config, owns_service=owns_service)
         app.state.server_runtime = runtime
         try:
-            await runtime.start(bot_gateway_token)
+            try:
+                await runtime.start(bot_gateway_token)
+            except Exception as exc:
+                logger.error(
+                    "runtime startup failed error_type=%s frames=%s",
+                    type(exc).__name__,
+                    safe_exception_frames(exc),
+                    extra={"error_type": type(exc).__name__},
+                )
+                raise
             from openviking.server.startup_gc import startup_gc_freeze
 
             with startup_gc_freeze(config.gc_freeze_on_startup):
@@ -400,7 +410,12 @@ def create_app(
                 ).model_dump(),
             )
 
-        logger.exception("Unhandled exception")
+        logger.error(
+            "Unhandled exception error_type=%s frames=%s",
+            type(exc).__name__,
+            safe_exception_frames(exc),
+            extra={"error_type": type(exc).__name__},
+        )
         return JSONResponse(
             status_code=500,
             content=Response(
@@ -466,6 +481,9 @@ def create_app(
     app.include_router(watches_router)
     app.include_router(webdav_router)
     app.include_router(bot_router, prefix="/bot/v1")
+    from openviking.server.routers.compile_runtime import router as compile_runtime_router
+
+    app.include_router(compile_runtime_router)
     app.include_router(bot_studio_router)
 
     # OAuth 2.1: when enabled, mount the official MCP SDK auth routes

@@ -17,6 +17,7 @@ from openviking.server.config import ServerConfig, TempUploadConfig
 from openviking.server.identity import RequestContext, Role
 from openviking.service.task_store import PersistentTaskStore
 from openviking.service.task_tracker import TaskTracker
+from openviking_cli.exceptions import InvalidArgumentError
 from openviking_cli.session.user_id import UserIdentifier
 from tests.utils.watch_fixtures import local_viking_fs
 
@@ -45,6 +46,25 @@ class _UploadFile:
 
     async def read(self, _size: int) -> bytes:
         return next(self._chunks, b"")
+
+
+@pytest.mark.asyncio
+async def test_empty_shared_upload_is_rejected_before_publication(monkeypatch, tmp_path):
+    path = tmp_path / "upload.tmp"
+    monkeypatch.setattr(temp_upload_store, "_create_temp_file", lambda **kwargs: str(path))
+    with pytest.raises(InvalidArgumentError, match="must not be empty"):
+        await temp_upload_store._stream_upload_to_local_temp(_UploadFile([]), 1024)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_empty_local_upload_leaves_no_file_or_metadata(monkeypatch, tmp_path):
+    config = SimpleNamespace(storage=SimpleNamespace(get_upload_temp_dir=lambda: tmp_path))
+    monkeypatch.setattr(temp_upload_store, "get_openviking_config", lambda: config)
+    store = temp_upload_store.TempUploadStore(ServerConfig())
+    with pytest.raises(InvalidArgumentError, match="must not be empty"):
+        await store.save_upload(_UploadFile([]), "local", object())
+    assert list(tmp_path.iterdir()) == []
 
 
 def _make_upload_id(created_at: float) -> str:

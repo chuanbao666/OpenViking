@@ -6,6 +6,7 @@ pub(super) const HEARTBEAT_TTL_SECS: u64 = 30;
 pub(super) const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 pub(super) const RECOVERY_INTERVAL_SECS: u64 = 10;
 pub(super) const RECOVERY_LEADER_TTL_SECS: u64 = 30;
+pub(super) const DELIVERY_LEASE_SECS: u64 = 30;
 
 // Every queue script receives the same keys (see QueueKeys::script_keys).
 // Dynamic group/node keys retain the queue's hash tag. Hex-encoded group keys
@@ -17,7 +18,18 @@ macro_rules! queue_script {
 local meta, pending, processing = KEYS[1], KEYS[2], KEYS[3]
 local message_group, active, owner, inflight = KEYS[4], KEYS[5], KEYS[6], KEYS[7]
 local delivery_owner, ready_free, names = KEYS[8], KEYS[9], KEYS[10]
+local delivery_token = KEYS[11]
 local prefix = string.sub(meta, 1, -6)
+local function now()
+    local t = redis.call('TIME')
+    return tonumber(t[1]) + tonumber(t[2]) / 1000000
+end
+local function owns_delivery(id, token, instance)
+    local expires = redis.call('ZSCORE', processing, id)
+    return expires and tonumber(expires) > now()
+        and redis.call('HGET', delivery_token, id) == token
+        and redis.call('HGET', delivery_owner, id) == instance
+end
 local function pending_count() return redis.call('ZCARD', pending) end
 local function pending_ids() return redis.call('ZRANGE', pending, 0, -1) end
 local function group_list(group, p)
@@ -53,6 +65,19 @@ local function push_pending(id, group, recovering)
     end
     mark_ready(group, list, id)
 end
+local function release_group(id)
+    local group = redis.call('HGET', message_group, id)
+    if group and string.sub(group, 1, 2) ~= 's:' then
+        if redis.call('HINCRBY', inflight, group, -1) == 0 then
+            local instance = redis.call('HGET', owner, group)
+            if instance then redis.call('SREM', node_ready(instance), group) end
+            redis.call('HDEL', inflight, group)
+            redis.call('HDEL', owner, group)
+            mark_ready(group)
+        end
+    end
+    return group
+end
 local function clear_queue(p)
     local ids = redis.call('ZRANGE', p .. ':pending', 0, -1)
     local deliveries = redis.call('ZRANGE', p .. ':processing', 0, -1)
@@ -66,7 +91,7 @@ local function clear_queue(p)
     end
     redis.call('DEL', p .. ':pending', p .. ':processing', p .. ':message_group',
         p .. ':group_active', p .. ':group_owner', p .. ':group_inflight',
-        p .. ':delivery_owner', p .. ':ready_free', p .. ':plain_pending')
+        p .. ':delivery_owner', p .. ':delivery_token', p .. ':ready_free', p .. ':plain_pending')
     redis.call('HDEL', p .. ':meta', 'pending_sequence', 'schedule_turn')
     return #ids + #deliveries
 end
@@ -158,9 +183,11 @@ else
         redis.call('SREM', node_ready(ARGV[2]), group)
     end
 end
-redis.call('ZADD', processing, ARGV[3], id)
+local token = tostring(redis.call('HINCRBY', meta, 'delivery_sequence', 1))
+redis.call('ZADD', processing, now() + tonumber(ARGV[3]), id)
 redis.call('HSET', delivery_owner, id, ARGV[2])
-return {id, payload}
+redis.call('HSET', delivery_token, id, token)
+return {id, payload, token}
 "#
 );
 
@@ -216,8 +243,10 @@ return result
 
 pub(super) const ACK_SCRIPT: &str = queue_script!(
     r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return 0 end
 if redis.call('ZREM', processing, ARGV[1]) == 0 then return 0 end
 redis.call('HDEL', delivery_owner, ARGV[1])
+redis.call('HDEL', delivery_token, ARGV[1])
 local group = redis.call('HGET', message_group, ARGV[1])
 if group then
     redis.call('HDEL', message_group, ARGV[1])
@@ -247,20 +276,22 @@ return clear_queue(prefix)
 
 pub(super) const RETRY_SCRIPT: &str = queue_script!(
     r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return 0 end
 if redis.call('ZREM', processing, ARGV[1]) == 0 then return 0 end
 redis.call('HDEL', delivery_owner, ARGV[1])
-local group = redis.call('HGET', message_group, ARGV[1])
+redis.call('HDEL', delivery_token, ARGV[1])
 -- A serial delivery keeps its active ID and goes ahead of its followers.
 -- Node affinity is released only when the final inflight delivery returns.
-if group and string.sub(group, 1, 2) ~= 's:' then
-    if redis.call('HINCRBY', inflight, group, -1) == 0 then
-        local instance = redis.call('HGET', owner, group)
-        redis.call('SREM', node_ready(instance), group)
-        redis.call('HDEL', inflight, group)
-        redis.call('HDEL', owner, group)
-    end
-end
+local group = release_group(ARGV[1])
 push_pending(ARGV[1], group, true)
+return 1
+"#
+);
+
+pub(super) const RENEW_SCRIPT: &str = queue_script!(
+    r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return 0 end
+redis.call('ZADD', processing, now() + tonumber(ARGV[4]), ARGV[1])
 return 1
 "#
 );
@@ -275,10 +306,11 @@ for _, id in ipairs(redis.call('ZRANGE', processing, 0, -1)) do
     if alive[instance] == nil then
         alive[instance] = redis.call('EXISTS', ARGV[1] .. instance .. ':alive')
     end
-    if alive[instance] == 0 then
-        local group = redis.call('HGET', message_group, id)
+    if alive[instance] == 0 or tonumber(redis.call('ZSCORE', processing, id)) <= now() then
+        local group = release_group(id)
         redis.call('ZREM', processing, id)
         redis.call('HDEL', delivery_owner, id)
+        redis.call('HDEL', delivery_token, id)
         push_pending(id, group, true)
         recovered = recovered + 1
     end
@@ -330,6 +362,7 @@ pub(super) struct QueueKeys {
     pub(super) group_owner: String,
     pub(super) group_inflight: String,
     pub(super) delivery_owner: String,
+    pub(super) delivery_token: String,
     pub(super) ready_free: String,
 }
 
@@ -346,6 +379,7 @@ impl QueueKeys {
             group_owner: format!("{prefix}:group_owner"),
             group_inflight: format!("{prefix}:group_inflight"),
             delivery_owner: format!("{prefix}:delivery_owner"),
+            delivery_token: format!("{prefix}:delivery_token"),
             ready_free: format!("{prefix}:ready_free"),
         }
     }
@@ -362,6 +396,7 @@ impl QueueKeys {
             self.delivery_owner,
             self.ready_free,
             queue_names_key(key_prefix),
+            self.delivery_token,
         ]
     }
 }

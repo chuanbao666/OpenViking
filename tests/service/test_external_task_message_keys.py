@@ -11,7 +11,7 @@ from openviking.server.identity import RequestContext, Role
 from openviking.service.compile_service import CompileService
 from openviking.service.external_task_service import ExternalTaskService
 from openviking.service.fs_service import FSService
-from openviking.service.task_domain import TaskRecord
+from openviking.service.task_domain import TaskRecord, TaskStatus
 from openviking.service.task_store import PersistentTaskStore
 from openviking.service.task_tracker import TaskTracker
 from openviking.storage.queuefs.queue_manager import QueueManager
@@ -105,3 +105,26 @@ def test_explicit_provider_key_preserves_account_and_task_type_scope():
     task.account_id = "租户"
     task.task_type = "other"
     assert service.queue_serial_key(task) != expected
+
+
+@pytest.mark.asyncio
+async def test_restore_claim_does_not_decrypt_unrelated_task_credentials(monkeypatch):
+    service = ExternalTaskService()
+    service.register(SimpleNamespace(task_type="compile", serialization_key=lambda p: p["to"]))
+    task = TaskRecord(
+        task_id="old-task", task_type="compile", account_id="acme", user_id="alice",
+        status=TaskStatus.RUNNING, stage="queued",
+        meta={"request": {"to": "viking://resources/target"}},
+    )
+    auth = {
+        "compile_execution": {"phase": "prepared"},
+        "openviking_connection": {"provider": "encrypted_external_task", "ciphertext": "broken"},
+    }
+    tracker = SimpleNamespace(get_task_auth=AsyncMock(return_value=auth))
+    monkeypatch.setattr("openviking.service.external_task_service.get_task_tracker", lambda: tracker)
+    service._task_auth = AsyncMock(side_effect=AssertionError("must not decrypt during recovery"))
+
+    await service.restore_tasks([task])
+
+    assert service._owners == {("acme", "compile", "viking://resources/target"): {"old-task"}}
+    service._task_auth.assert_not_awaited()

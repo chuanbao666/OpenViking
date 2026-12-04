@@ -4,6 +4,7 @@ import asyncio
 import json
 import shlex
 import sys
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,6 +35,7 @@ from vikingbot.compile.results import Document, Group, RouteResponse
 from vikingbot.compile.service import BotCompileService
 from vikingbot.compile.skill_resources import EvidenceReader
 from vikingbot.compile.sources import split_source
+from vikingbot.compile.store import CompileTaskStore
 from vikingbot.config.schema import Config, SessionKey
 from vikingbot.openviking_mount.ov_server import VikingClient
 from vikingbot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
@@ -1074,6 +1076,30 @@ async def run_conversation_task(service, request):
     return await service.store.get(accepted.task_id)
 
 
+async def test_compile_freezes_and_uses_requested_model(pipeline, conversation_service):
+    service, request = conversation_service
+    request.args = {"model_name": " task-model "}
+    uri = request.to + "/page.md"
+    pipeline.client.write = AsyncMock(return_value={"uri": uri, "content_updated": True})
+    write = ToolCallRequest("write", "openviking_write", {"path": "page.md", "content": "Page"}, 0)
+    chat = AsyncMock(side_effect=[LLMResponse("", tool_calls=[write]), LLMResponse("Done")])
+    service.agent_loop.provider.chat = chat
+    task = await run_conversation_task(service, request)
+    assert task.status == "completed"
+    assert task.sanitized_request.model_name == "task-model"
+    assert all(call.kwargs["model"] == "task-model" for call in chat.await_args_list)
+    assert service.agent_loop.model == "test-model"
+
+
+@pytest.mark.parametrize("value", ["", " ", 42, []])
+async def test_compile_rejects_invalid_requested_model(conversation_service, value):
+    service, request = conversation_service
+    request.args = {"model_name": value}
+    with pytest.raises(CompileFailure, match="args.model_name"):
+        await service.create_task(request, principal_scope="alice")
+    assert not service._tasks
+
+
 @pytest.mark.parametrize("switch_target", [False, True], ids=["same-target", "changed-target"])
 async def test_simple_conversation_across_tasks(pipeline, conversation_service, switch_target):
     service, request = conversation_service
@@ -1144,6 +1170,100 @@ async def test_compile_cache_survives_until_last_conversation_task_exits(convers
     await service.cancel_task(second.task_id, principal_scope="alice")
     await asyncio.gather(*service._tasks)
     assert key not in sessions._cache
+
+
+async def test_new_compile_replica_preserves_owner_and_routes_cancellation(conversation_service):
+    """共享目录的新副本不能毒化活跃任务；取消由原执行者完成。"""
+    service, request = conversation_service
+    started = asyncio.Event()
+
+    async def wait_for_cancel(**kwargs):
+        started.set()
+        await asyncio.Future()
+
+    service.agent_loop.provider.chat = wait_for_cancel
+    accepted = await service.create_task(request, principal_scope="alice")
+    await asyncio.wait_for(started.wait(), timeout=10)
+    replica = BotCompileService(agent_loop=service.agent_loop)
+    await replica.start()
+    assert (await replica.store.get(accepted.task_id)).status == "running"
+    await replica.create_task(request, principal_scope="alice", task_id=accepted.task_id)
+    assert not replica._tasks
+    await replica.cancel_task(accepted.task_id, principal_scope="alice")
+    await asyncio.wait_for(asyncio.gather(*service._tasks), timeout=10)
+    assert (await replica.store.get(accepted.task_id)).status == "cancelled"
+    await replica.close()
+
+
+async def test_compile_recovers_original_task_after_executor_loss(pipeline, conversation_service):
+    """丢失执行者后沿认证状态查询接续，保持原任务和冻结输入。"""
+    service, request = conversation_service
+    started = asyncio.Event()
+
+    async def interrupted(**kwargs):
+        started.set()
+        await asyncio.Future()
+
+    service.agent_loop.provider.chat = interrupted
+    accepted = await service.create_task(request, principal_scope="alice")
+    await asyncio.wait_for(started.wait(), timeout=10)
+    (runner,) = service._tasks
+    runner.cancel()
+    await asyncio.gather(runner, return_exceptions=True)
+    replica = BotCompileService(agent_loop=service.agent_loop)
+    await replica.start()
+    record = await replica.store.get(accepted.task_id)
+    assert record.error.code == "BOT_RESTARTED"
+    uri = request.to + "/page.md"
+    pipeline.client.write = AsyncMock(return_value={"uri": uri, "content_updated": True})
+    write = ToolCallRequest("write", "openviking_write", {"path": "page.md", "content": "Page"}, 0)
+    service.agent_loop.provider.chat = AsyncMock(
+        side_effect=[LLMResponse("", tool_calls=[write]), LLMResponse("Done")]
+    )
+    assert await replica.get_task(accepted.task_id, principal_scope="bob", connection={}) is None
+    result = await replica.get_task(accepted.task_id, principal_scope="alice", connection={})
+    assert result["status"] in {"accepted", "running"}
+    await asyncio.wait_for(asyncio.gather(*replica._tasks), timeout=10)
+    final = await replica.store.get(accepted.task_id)
+    assert final.status == "completed" and final.task_id == accepted.task_id, final.error
+    assert final.sanitized_request == record.sanitized_request
+    assert final.result.updated == [uri]
+    assert final.meta["restarts"] == 1
+    assert len(list(replica.store.root.glob("cmp_*.json"))) == 1
+    await replica.close()
+
+
+async def test_compile_prune_preserves_record_updated_by_another_replica(
+    conversation_service, monkeypatch
+):
+    """回收旧快照前，另一副本更新的任务必须保留。"""
+    service, request = conversation_service
+    task = CompileTask(
+        task_id="cmp_prune_revision",
+        principal_scope="alice",
+        sanitized_request=await service._normalize_request(request, connection={}),
+        status="completed",
+        stage="completed",
+        created_at="2020-01-01T00:00:00Z",
+        updated_at="2020-01-01T00:00:00Z",
+    )
+    await service.store.create(task)
+    peer = CompileTaskStore(service.config.bot_data_path)
+    original = service.store._task_lock
+    calls = 0
+
+    @asynccontextmanager
+    async def interleave(task_id):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await peer.update(task_id, lambda record: record.meta.update(recovered=True))
+        async with original(task_id):
+            yield
+
+    monkeypatch.setattr(service.store, "_task_lock", interleave)
+    assert await service.store.prune_terminal(retention_seconds=86400, max_records=1000) == 0
+    assert (await service.store.get(task.task_id)).meta["recovered"] is True
 
 
 def test_exec_receipts_only_count_writes_under_the_compile_target():

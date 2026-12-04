@@ -65,8 +65,11 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
             "CollectionName": self._collection_name,
         }
         response = self._client().do_req(method, path=path, req_body=req)
-        if response.status_code != 200:
+        if response.status_code == 404:
             return None
+        if response.status_code != 200:
+            # 权限或后端故障不能伪装成“预建集合不存在”。
+            raise VikingDBCollection._build_response_error(response, path)
         result = response.json()
         meta = result.get("Result", {})
         return meta or None

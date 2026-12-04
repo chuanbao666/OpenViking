@@ -344,6 +344,9 @@ impl LocalFileSystem {
         if error.kind() == std::io::ErrorKind::NotFound {
             return Error::NotFound(path.to_string());
         }
+        if error.kind() == std::io::ErrorKind::NotADirectory {
+            return Error::NotADirectory(path.to_string());
+        }
         Error::plugin(format!("failed to read file: {}", error))
     }
 
@@ -688,8 +691,29 @@ impl LocalFileSystem {
                 break;
             }
 
-            let dent =
-                dent.map_err(|e| Error::plugin(format!("failed to walk directory: {}", e)))?;
+            let dent = match dent {
+                Ok(dent) => dent,
+                Err(error)
+                    if error.io_error().is_some_and(|io| {
+                        matches!(io.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                    }) =>
+                {
+                    if !query_root.exists() {
+                        return Err(Error::NotFound(virtual_path.to_string()));
+                    }
+                    if !query_root.is_dir() {
+                        return Err(Error::NotADirectory(virtual_path.to_string()));
+                    }
+                    // 并发清理的子目录不应让仍存在的查询根失败。
+                    continue;
+                }
+                Err(error) => {
+                    return Err(Error::plugin(format!(
+                        "failed to walk directory: {}",
+                        error
+                    )));
+                }
+            };
             raw_seen += 1;
 
             if raw_seen <= start {
@@ -959,13 +983,11 @@ impl FileSystem for LocalFileSystem {
             }
 
             // Read directory
-            let entries = fs::read_dir(&local_path)
-                .map_err(|e| Error::plugin(format!("failed to read directory: {}", e)))?;
+            let entries = fs::read_dir(&local_path).map_err(|e| Self::map_error(&path, e))?;
 
             let mut files = Vec::new();
             for entry in entries {
-                let entry =
-                    entry.map_err(|e| Error::plugin(format!("failed to read entry: {}", e)))?;
+                let entry = entry.map_err(|e| Self::map_error(&path, e))?;
                 let Some(metadata) = Self::read_entry_metadata(&entry)? else {
                     continue;
                 };

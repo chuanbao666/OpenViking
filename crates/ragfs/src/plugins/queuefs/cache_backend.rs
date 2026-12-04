@@ -2,10 +2,11 @@ use super::backend::{Message, QueueState, StoredMessage};
 use super::cache_protocol::{
     encoded_group_key, heartbeat_key, instance_key_prefix, last_enqueue_time_from_pending_payloads,
     queue_key_prefix, queue_names_key, recovery_leader_key, unix_secs, QueueKeys, ACK_SCRIPT,
-    ACQUIRE_RECOVERY_LEADER_SCRIPT, CLEAR_SCRIPT, CREATE_QUEUE_SCRIPT, DEQUEUE_SCRIPT,
-    ENQUEUE_SCRIPT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TTL_SECS, LIST_UNACKED_SCRIPT, PEEK_SCRIPT,
-    PENDING_IDS_SCRIPT, RECOVERY_INTERVAL_SECS, RECOVERY_LEADER_TTL_SECS, RECOVER_STALE_SCRIPT,
-    RELEASE_RECOVERY_LEADER_SCRIPT, REMOVE_QUEUE_SCRIPT, RETRY_SCRIPT, STATUS_SCRIPT,
+    ACQUIRE_RECOVERY_LEADER_SCRIPT, CLEAR_SCRIPT, CREATE_QUEUE_SCRIPT, DELIVERY_LEASE_SECS,
+    DEQUEUE_SCRIPT, ENQUEUE_SCRIPT, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TTL_SECS,
+    LIST_UNACKED_SCRIPT, PEEK_SCRIPT, PENDING_IDS_SCRIPT, RECOVERY_INTERVAL_SECS,
+    RECOVERY_LEADER_TTL_SECS, RECOVER_STALE_SCRIPT, RELEASE_RECOVERY_LEADER_SCRIPT,
+    REMOVE_QUEUE_SCRIPT, RENEW_SCRIPT, RETRY_SCRIPT, STATUS_SCRIPT,
 };
 use crate::cache_runtime::{
     CacheError, CacheOperation, CacheRuntime, Expiration, ScriptRequest, ScriptValue, SetOptions,
@@ -22,20 +23,22 @@ use uuid::Uuid;
 const CREATE_QUEUE_ID: &str = "queuefs.create_queue.v2";
 const REMOVE_QUEUE_ID: &str = "queuefs.remove_queue.v3";
 const ENQUEUE_ID: &str = "queuefs.enqueue.v4";
-const DEQUEUE_ID: &str = "queuefs.dequeue.v4";
+const DEQUEUE_ID: &str = "queuefs.dequeue.v5";
 const PEEK_ID: &str = "queuefs.peek.v2";
 const STATUS_ID: &str = "queuefs.status.v2";
 const PENDING_IDS_ID: &str = "queuefs.pending_ids.v1";
 const LIST_UNACKED_ID: &str = "queuefs.list_unacked.v2";
-const ACK_ID: &str = "queuefs.ack.v4";
-const RETRY_ID: &str = "queuefs.retry.v1";
+const ACK_ID: &str = "queuefs.ack.v5";
+const RETRY_ID: &str = "queuefs.retry.v2";
+const RENEW_ID: &str = "queuefs.renew.v1";
 const CLEAR_ID: &str = "queuefs.clear.v4";
-const RECOVER_STALE_ID: &str = "queuefs.recover_stale.v4";
+const RECOVER_STALE_ID: &str = "queuefs.recover_stale.v5";
 const ACQUIRE_RECOVERY_LEADER_ID: &str = "queuefs.acquire_recovery_leader.v1";
 const RELEASE_RECOVERY_LEADER_ID: &str = "queuefs.release_recovery_leader.v1";
 
 const SCRIPT_DEFINITIONS: &[(&str, &str)] = &[
     (RETRY_ID, RETRY_SCRIPT),
+    (RENEW_ID, RENEW_SCRIPT),
     (CREATE_QUEUE_ID, CREATE_QUEUE_SCRIPT),
     (REMOVE_QUEUE_ID, REMOVE_QUEUE_SCRIPT),
     (ENQUEUE_ID, ENQUEUE_SCRIPT),
@@ -308,7 +311,7 @@ impl CacheQueueStorage {
         let args = vec![
             bytes(&keys.message_prefix),
             bytes(&self.instance_id),
-            bytes(unix_secs(SystemTime::now()).to_string()),
+            bytes(DELIVERY_LEASE_SECS.to_string()),
         ];
         match self
             .execute(
@@ -320,12 +323,11 @@ impl CacheQueueStorage {
             .await?
         {
             ScriptValue::Null => Ok(None),
-            ScriptValue::Array(values) => values
-                .get(1)
-                .ok_or_else(|| Error::internal("redis dequeue returned no payload"))
-                .and_then(string_value)
-                .and_then(Self::decode_message)
-                .map(Some),
+            ScriptValue::Array(values) if values.len() == 3 => {
+                let mut message = Self::decode_message(string_value(&values[1])?)?;
+                message.delivery_token = Some(string_value(&values[2])?.to_string());
+                Ok(Some(message))
+            }
             other => Err(invalid_result("dequeue", other)),
         }
     }
@@ -409,7 +411,7 @@ impl CacheQueueStorage {
         Ok(())
     }
 
-    pub(super) async fn ack(&self, queue_name: &str, msg_id: &str) -> Result<bool> {
+    pub(super) async fn ack(&self, queue_name: &str, msg_id: &str, token: &str) -> Result<bool> {
         self.require_queue(queue_name).await?;
         let keys = QueueKeys::new(&self.key_prefix, queue_name);
         boolean(
@@ -417,13 +419,13 @@ impl CacheQueueStorage {
                 "ack",
                 ACK_ID,
                 keys.script_keys(&self.key_prefix),
-                vec![bytes(msg_id)],
+                vec![bytes(msg_id), bytes(token), bytes(&self.instance_id)],
             )
             .await?,
         )
     }
 
-    pub(super) async fn retry(&self, queue_name: &str, msg_id: &str) -> Result<bool> {
+    pub(super) async fn retry(&self, queue_name: &str, msg_id: &str, token: &str) -> Result<bool> {
         self.require_queue(queue_name).await?;
         let keys = QueueKeys::new(&self.key_prefix, queue_name);
         Ok(integer(
@@ -431,10 +433,29 @@ impl CacheQueueStorage {
                 "retry",
                 RETRY_ID,
                 keys.script_keys(&self.key_prefix),
-                vec![bytes(msg_id)],
+                vec![bytes(msg_id), bytes(token), bytes(&self.instance_id)],
             )
             .await?,
         )? > 0)
+    }
+
+    pub(super) async fn renew(&self, queue_name: &str, msg_id: &str, token: &str) -> Result<bool> {
+        self.require_queue(queue_name).await?;
+        let keys = QueueKeys::new(&self.key_prefix, queue_name);
+        boolean(
+            self.execute(
+                "renew",
+                RENEW_ID,
+                keys.script_keys(&self.key_prefix),
+                vec![
+                    bytes(msg_id),
+                    bytes(token),
+                    bytes(&self.instance_id),
+                    bytes(DELIVERY_LEASE_SECS.to_string()),
+                ],
+            )
+            .await?,
+        )
     }
 
     #[allow(dead_code)]
@@ -754,6 +775,161 @@ fn cache_error(operation: &str, error: CacheError) -> Error {
 mod tests {
     use super::*;
 
+    async fn redis_test_runtime() -> Option<Arc<CacheRuntime>> {
+        let endpoint = std::env::var("REDIS_URL").ok()?;
+        Some(
+            CacheRuntime::redis(crate::cache_runtime::RedisProviderConfig {
+                endpoints: vec![endpoint],
+                command_timeout_ms: 1_000,
+                ..crate::cache_runtime::RedisProviderConfig::default()
+            })
+            .await
+            .unwrap(),
+        )
+    }
+
+    async fn expire_delivery(storage: &CacheQueueStorage, id: &str) {
+        storage
+            .runtime
+            .register_script(
+                "queuefs.test.expire".to_string(),
+                "redis.call('ZADD', KEYS[1], 0, ARGV[1]); return 1".to_string(),
+            )
+            .unwrap();
+        storage
+            .execute(
+                "expire test delivery",
+                "queuefs.test.expire",
+                vec![QueueKeys::new(&storage.key_prefix, "jobs").processing],
+                vec![bytes(id)],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn wait_delivery(storage: &CacheQueueStorage) -> Message {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(message) = storage.dequeue("jobs").await.unwrap() {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn expired_delivery_fences_old_ack_retry_and_renew_on_same_and_other_nodes() {
+        let Some(runtime) = redis_test_runtime().await else {
+            return;
+        };
+        for same_node in [true, false] {
+            let prefix = format!("queuefs-fencing:{}", Uuid::new_v4());
+            let first = CacheQueueStorage::open_with_timing(
+                runtime.clone(),
+                prefix.clone(),
+                fast_background_timing(),
+            )
+            .await
+            .unwrap();
+            let peer = CacheQueueStorage::open_with_timing(
+                runtime.clone(),
+                prefix.clone(),
+                fast_background_timing(),
+            )
+            .await
+            .unwrap();
+            first.create_queue("jobs").await.unwrap();
+            let mut message = Message::new(b"original".to_vec());
+            message.serial_key = Some("A".to_string());
+            let id = message.id.clone();
+            first.enqueue("jobs", message).await.unwrap();
+            let old = first.dequeue("jobs").await.unwrap().unwrap();
+            let token = old.delivery_token.unwrap();
+            assert!(first.renew("jobs", &id, &token).await.unwrap());
+            expire_delivery(&first, &id).await;
+            assert!(!first.renew("jobs", &id, &token).await.unwrap());
+            let current = if same_node { &first } else { &peer };
+            let reclaimed = wait_delivery(current).await;
+            assert_eq!(reclaimed.id, id);
+            let next_token = reclaimed.delivery_token.unwrap();
+            assert_ne!(next_token, token);
+            assert!(!first.ack("jobs", &id, &token).await.unwrap());
+            assert!(!first.retry("jobs", &id, &token).await.unwrap());
+            assert!(!first.renew("jobs", &id, &token).await.unwrap());
+            assert_eq!(current.status("jobs").await.unwrap().processing, 1);
+            assert!(current.ack("jobs", &id, &next_token).await.unwrap());
+            first.remove_queue("jobs").await.unwrap();
+            first.shutdown().await.unwrap();
+            peer.shutdown().await.unwrap();
+            runtime.del(&[queue_names_key(&prefix)]).await.unwrap();
+        }
+        runtime.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_dequeue_response_recovers_while_consumer_heartbeat_is_alive() {
+        let Some(runtime) = redis_test_runtime().await else {
+            return;
+        };
+        let prefix = format!("queuefs-lost-response:{}", Uuid::new_v4());
+        let consumer = CacheQueueStorage::open_with_timing(
+            runtime.clone(),
+            prefix.clone(),
+            fast_background_timing(),
+        )
+        .await
+        .unwrap();
+        consumer.create_queue("jobs").await.unwrap();
+        let mut message = Message::new(b"original".to_vec());
+        message.serial_key = Some("A".to_string());
+        let id = message.id.clone();
+        consumer.enqueue("jobs", message).await.unwrap();
+        let mut follower = Message::new(b"follower".to_vec());
+        follower.serial_key = Some("A".to_string());
+        let follower_id = follower.id.clone();
+        consumer.enqueue("jobs", follower).await.unwrap();
+        let keys = QueueKeys::new(&prefix, "jobs");
+        // 模拟 Redis 已领取，但响应未交给 Python；实例心跳持续。
+        consumer
+            .execute(
+                "drop dequeue response",
+                DEQUEUE_ID,
+                keys.script_keys(&prefix),
+                vec![
+                    bytes(QueueKeys::new(&prefix, "jobs").message_prefix),
+                    bytes(&consumer.instance_id),
+                    bytes(DELIVERY_LEASE_SECS.to_string()),
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(consumer.dequeue("jobs").await.unwrap().is_none());
+        expire_delivery(&consumer, &id).await;
+        let recovered = wait_delivery(&consumer).await;
+        assert_eq!(recovered.id, id);
+        assert!(runtime
+            .get(&heartbeat_key(&prefix, &consumer.instance_id))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(consumer.dequeue("jobs").await.unwrap().is_none());
+        consumer
+            .ack("jobs", &id, recovered.delivery_token.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            consumer.dequeue("jobs").await.unwrap().unwrap().id,
+            follower_id
+        );
+        consumer.remove_queue("jobs").await.unwrap();
+        consumer.shutdown().await.unwrap();
+        runtime.del(&[queue_names_key(&prefix)]).await.unwrap();
+        runtime.close().await.unwrap();
+    }
+
     fn lifecycle_test_runtime() -> Arc<CacheRuntime> {
         let provider = Arc::new(
             crate::cache_runtime::MemoryMockProvider::new().with_script_handler(|_| {
@@ -950,7 +1126,14 @@ mod tests {
         assert_eq!(recovered.id, message_id);
         assert_eq!(recovered.serial_key.as_deref(), Some("A"));
         assert!(survivor.dequeue("jobs").await.unwrap().is_none());
-        survivor.ack("jobs", &message_id).await.unwrap();
+        survivor
+            .ack(
+                "jobs",
+                &message_id,
+                recovered.delivery_token.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(
             survivor.dequeue("jobs").await.unwrap().unwrap().id,
             later_id

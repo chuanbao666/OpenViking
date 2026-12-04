@@ -22,6 +22,7 @@ from openviking.connector.auth import is_external_feishu_auth, restore_feishu_re
 from openviking.connector.delegate import ConnectorDelegate
 from openviking.observability.http_error_context import sanitize_public_http_error
 from openviking.observability.log_safety import (
+    safe_exception_frames,
     safe_log_fields,
     safe_path_for_log,
     safe_uri_for_log,
@@ -489,7 +490,9 @@ class WatchManager:
 
         return await run_to_completion(submit)
 
-    async def _trigger(self, task_id: str, *, manual: bool) -> Optional[WatchReceipt]:
+    async def _trigger(
+        self, task_id: str, *, manual: bool, retry_terminal: bool = True
+    ) -> Optional[WatchReceipt]:
         task = await self.store.get_candidate(task_id)
         if task is None:
             return None
@@ -498,7 +501,7 @@ class WatchManager:
             if state is None or state.deleted:
                 return None
             if state.run_started_at is not None:
-                return await self._reuse(state, retry_terminal=True, manual=manual)
+                return await self._reuse(state, retry_terminal=retry_terminal, manual=manual)
         run = None
         lock_error = None
         try:
@@ -514,7 +517,7 @@ class WatchManager:
             # Another caller may have attached its Task since the entry read.
             latest = await self.store.get_state(task_id)
             receipt = (
-                await self._reuse(latest, retry_terminal=True, manual=manual)
+                await self._reuse(latest, retry_terminal=retry_terminal, manual=manual)
                 if latest and not latest.deleted
                 else None
             )
@@ -624,6 +627,13 @@ class WatchManager:
             await self.settle_record(actual_run, record)
             return WatchReceipt(task_id, actual_run.run_id, False)
         except Exception as exc:
+            logger.error(
+                "watch submission failed watch_hash=%s error_type=%s frames=%s",
+                short_hash(task_id),
+                type(exc).__name__,
+                safe_exception_frames(exc),
+                extra={"error_type": type(exc).__name__},
+            )
             if actual_run.run_id is not None:
                 owner = {"account_id": task.account_id, "user_id": task.user_id}
                 record = await self.tracker.get(actual_run.run_id, **owner)
@@ -656,9 +666,10 @@ class WatchManager:
         if record is None:
             return None
         if record.is_terminal():
-            await self.settle_running(self.observation(state), record)
-            if retry_terminal:
-                return await self._trigger(run.task_id, manual=manual)
+            settled = await self.settle_running(self.observation(state), record)
+            # CAS未生效或其他节点抢占时，只复用原回执；一次调用至多重领一次。
+            if retry_terminal and settled:
+                return await self._trigger(run.task_id, manual=manual, retry_terminal=False)
         return WatchReceipt(run.task_id, run.run_id, True)
 
     async def _submit_resource(self, run: WatchRun, on_task_created: Any) -> Any:

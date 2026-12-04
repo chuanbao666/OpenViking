@@ -207,6 +207,7 @@ class BotCompileService:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._start_lock = asyncio.Lock()
         self._started = False
+        self._closing = False
 
     async def start(self) -> None:
         async with self._start_lock:
@@ -217,11 +218,15 @@ class BotCompileService:
             self._started = True
 
     async def close(self) -> None:
-        """Cancel active work and let task finally blocks release their sandboxes."""
+        """先在 gateway 的30秒停止预算内排空；超时保留原任务供接续。"""
+        self._closing = True
         tasks = list(self._tasks)
-        for task in tasks:
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=25)
+        for task in pending:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def create_task(
         self,
@@ -231,6 +236,8 @@ class BotCompileService:
         task_id: str | None = None,
     ) -> CompileAccepted:
         await self.start()
+        if self._closing:
+            raise CompileFailure("UNAVAILABLE", "Compile executor is draining.", stage="queued")
         if task_id is not None:
             try:
                 existing = await self.store.get(task_id)
@@ -247,6 +254,12 @@ class BotCompileService:
                         "Compile session belongs to another principal.",
                         stage="queued",
                     )
+                connection = (
+                    request.openviking_connection.model_dump(exclude_none=True)
+                    if request.openviking_connection is not None
+                    else {}
+                )
+                await self._resume_task(existing, connection)
                 return CompileAccepted(
                     session_id=existing.task_id,
                     task_id=existing.task_id,
@@ -255,6 +268,7 @@ class BotCompileService:
                 )
         runner_started = False
         conversation_key = None
+        execution = None
         try:
             connection = (
                 request.openviking_connection.model_dump(exclude_none=True)
@@ -275,6 +289,11 @@ class BotCompileService:
                 )
             normalized_request = await self._normalize_request(request, connection=connection)
             task_id = task_id or "cmp_" + uuid.uuid4().hex
+            execution = self.store.claim_execution(task_id)
+            if execution is None:
+                return CompileAccepted(
+                    session_id=task_id, task_id=task_id, to=normalized_request.to
+                )
             now = utc_now()
             task = CompileTask(
                 task_id=task_id,
@@ -338,6 +357,7 @@ class BotCompileService:
             runner.add_done_callback(self._tasks.discard)
             # A runner cancelled before its first turn never enters its coroutine's finally block.
             runner.add_done_callback(lambda _: self._release_conversation(conversation_key))
+            runner.add_done_callback(lambda _: execution.close())
             runner_started = True
             return CompileAccepted(
                 session_id=task_id,
@@ -347,6 +367,79 @@ class BotCompileService:
         finally:
             if not runner_started and conversation_key is not None:
                 self._release_conversation(conversation_key)
+            if not runner_started and execution is not None:
+                execution.close()
+
+    async def _resume_task(self, task: CompileTask, connection: Mapping[str, Any]) -> None:
+        """只接续失去执行者的原任务；使用冻结输入，不接受新请求改写业务。"""
+        restarted = task.status == "failed" and task.error and task.error.code == "BOT_RESTARTED"
+        if (
+            self._closing
+            or (task.status in TERMINAL_STATUSES and not restarted)
+            or task.status == "cancelling"
+        ):
+            return
+        execution = self.store.claim_execution(task.task_id)
+        if execution is None:
+            return
+        started = False
+        try:
+            current = await self.store.get(task.task_id)
+            if current is None:
+                return
+            restarted = (
+                current.status == "failed"
+                and current.error
+                and current.error.code == "BOT_RESTARTED"
+            )
+            if current.status == "cancelling" or (
+                current.status in TERMINAL_STATUSES and not restarted
+            ):
+                return
+            if not connection and self._openviking_auth_mode() != "dev":
+                raise CompileFailure("UNAUTHENTICATED", "Compile recovery requires authentication.")
+
+            resumed = False
+
+            def resume(record):
+                nonlocal resumed
+                restart = (
+                    record.status == "failed"
+                    and record.error
+                    and record.error.code == "BOT_RESTARTED"
+                )
+                if record.status == "cancelling" or (
+                    record.status in TERMINAL_STATUSES and not restart
+                ):
+                    return
+                record.status = "accepted"
+                record.stage = "queued"
+                record.error = None
+                record.meta["restarts"] = record.meta.get("restarts", 0) + 1
+                resumed = True
+
+            await self.store.update(task.task_id, resume)
+            if not resumed:
+                return
+            key = current.conversation_key
+            self._conversation_users[key] += 1
+            runner = asyncio.create_task(
+                self._run_task_with_cleanup(task.task_id, current.sanitized_request, connection),
+                name=f"compile:{task.task_id}",
+            )
+            self._tasks.add(runner)
+            runner.add_done_callback(self._tasks.discard)
+            runner.add_done_callback(lambda _: self._release_conversation(key))
+            runner.add_done_callback(lambda _: execution.close())
+            started = True
+            logger.info(
+                "Compile task resumed task_id={} restarts={}",
+                task.task_id,
+                current.meta.get("restarts", 0) + 1,
+            )
+        finally:
+            if not started:
+                execution.close()
 
     def _release_conversation(self, key: SessionKey) -> None:
         """Release one task's claim on key and evict its history when the last task exits."""
@@ -414,7 +507,12 @@ class BotCompileService:
         )
 
     async def get_task(
-        self, task_id: str, *, principal_scope: str, include_recovery_proof: bool = False
+        self,
+        task_id: str,
+        *,
+        principal_scope: str,
+        include_recovery_proof: bool = False,
+        connection: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         await self.start()
         try:
@@ -423,6 +521,11 @@ class BotCompileService:
             return None
         if task is None or task.principal_scope != principal_scope:
             return None
+        if connection is not None:
+            await self._resume_task(task, connection)
+            task = await self.store.get(task_id)
+            if task is None:
+                return None
         return task.public_dict(include_recovery_proof=include_recovery_proof)
 
     async def cancel_task(self, task_id: str, *, principal_scope: str) -> dict[str, Any] | None:
@@ -456,8 +559,15 @@ class BotCompileService:
             ),
             None,
         )
-        if runner is None or not runner.cancel():
-            await self._finish_cancellation(task_id)
+        if runner is not None:
+            runner.cancel()
+        else:
+            owner = self.store.claim_execution(task_id)
+            if owner is not None:
+                try:
+                    await self._finish_cancellation(task_id)
+                finally:
+                    owner.close()
         latest = await self.store.get(task_id)
         return latest.public_dict() if latest is not None else None
 
@@ -488,6 +598,7 @@ class BotCompileService:
         request: SanitizedCompileRequest,
         connection: dict[str, Any],
     ) -> None:
+        monitor = asyncio.create_task(self._watch_cancellation(task_id, asyncio.current_task()))
         try:
             await self._run_task(task_id, request, connection)
         except asyncio.CancelledError:
@@ -495,10 +606,21 @@ class BotCompileService:
             if task is None or task.status != "cancelling":
                 raise
         finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
             try:
                 await self._finish_cancellation(task_id)
             finally:
                 await self._prune_terminal_tasks()
+
+    async def _watch_cancellation(self, task_id, runner) -> None:
+        """其他副本可写取消意图，真正的执行者负责停止副作用并落终态。"""
+        while True:
+            task = await self.store.get(task_id)
+            if task is not None and task.status == "cancelling":
+                runner.cancel()
+                return
+            await asyncio.sleep(0.5)
 
     async def _finish_cancellation(self, task_id: str) -> None:
         def finish(task: CompileTask) -> None:
@@ -521,6 +643,15 @@ class BotCompileService:
         connection: Mapping[str, Any],
     ) -> SanitizedCompileRequest:
         args = request.args or {}
+        model_name = args.get("model_name")
+        if model_name is not None:
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise CompileFailure(
+                    "INVALID_ARGUMENT",
+                    "args.model_name must be a non-empty string.",
+                    stage="queued",
+                )
+            model_name = model_name.strip()
         conversation_id = None
         if "session-id" in args:
             conversation_id = args["session-id"]
@@ -643,6 +774,7 @@ class BotCompileService:
                 "changes": changes,
                 "loop_turn": loop_turn,
                 "conversation_id": conversation_id,
+                "model_name": model_name,
             }
         )
 
@@ -797,7 +929,7 @@ class BotCompileService:
                 "bus": self.agent_loop.bus,
                 "provider": _CompileProvider(self.agent_loop.provider, self._model_slots),
                 "workspace": workspace,
-                "model": self.agent_loop.model,
+                "model": request.model_name or self.agent_loop.model,
                 "temperature": self.agent_loop.temperature,
                 "sandbox_manager": sandbox_manager,
                 "config": task_config,

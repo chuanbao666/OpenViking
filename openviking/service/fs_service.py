@@ -67,6 +67,7 @@ from openviking.storage.abstract_overview import (
     AbstractOverviewFormatError,
     body_for_preview,
     is_abstract_overview_uri,
+    parse_abstract_overview,
     render_abstract_overview,
 )
 from openviking.storage.acl import AclAction, AclMode, AclSpec
@@ -728,7 +729,21 @@ class FSService:
             if not as_item:
                 await viking_fs.mkdir(uri, ctx=ctx, lease_ref=lease)
                 if not file_only:
-                    await initialize(IngestOptions(acl_update=acl_update), lease)
+                    if acl_update is not None:
+                        # 初始权限必须随mkdir生效，不能在异步Embedding前暴露默认授权。
+                        async def initialize_acl():
+                            await initialize(IngestOptions(acl_update=acl_update), lease)
+
+                        await run_tracked_operation(
+                            "mkdir",
+                            account_id=ctx.account_id,
+                            user_id=ctx.user.user_id,
+                            operation=initialize_acl,
+                            wait=True,
+                            resource_id=directory_uri,
+                        )
+                    else:
+                        await initialize(IngestOptions(), lease)
                 return None
 
             async def create_item():
@@ -2552,8 +2567,22 @@ class FSService:
                         ContextLevel.ABSTRACT, uri, "This is the compile generated folder"
                     )
                     await viking_fs.write_file(f"{uri}/{name}", raw, ctx=ctx, lease_ref=lease)
-                if not body_for_preview(raw).strip():
-                    raise InvalidArgumentError(f"Directory summary is empty: {uri}/{name}")
+                document = parse_abstract_overview(raw)
+                if not document.body.strip():
+                    if level != 0 or document.is_manual_abstract:
+                        raise InvalidArgumentError(f"Directory summary is empty: {uri}/{name}")
+                    # 自动生成的空摘要与缺失摘要使用同一初始化正文，保留来源和新鲜度元数据。
+                    raw = render_abstract_overview(
+                        ContextLevel.ABSTRACT,
+                        document.metadata.get("directory") or uri,
+                        "This is the compile generated folder",
+                        document.metadata,
+                    )
+                    await viking_fs.write_file(f"{uri}/{name}", raw, ctx=ctx, lease_ref=lease)
+                    progress["repaired_abstract"] = True
+                    logger.info(
+                        "Compile target empty abstract repaired uri=%s", safe_uri_for_log(uri)
+                    )
                 summaries[level] = raw
         finally:
             await run_to_completion(lambda: agfs.pathlock_release(lease))
@@ -2566,6 +2595,15 @@ class FSService:
         indexed = {record["level"] for record in existing}
         expected = set(summaries) | indexed
         missing = set(summaries) - indexed
+        if (
+            progress.get("repaired_abstract")
+            or any(record.get("level") == 0 and not record.get("abstract") for record in existing)
+        ) and not any(
+            record.get("level") == 0 and record.get("abstract") == body_for_preview(summaries[0])
+            for record in existing
+        ):
+            # 已存在的旧L0也必须更新，不能仅凭tag可见就宣布修复完成。
+            missing.add(0)
         if missing and time.time() - progress.get("last_index_enqueue", 0) >= 300:
             # Failed embeddings must not fail this retryable Task or its Compile caller.
             with detach_task_context():

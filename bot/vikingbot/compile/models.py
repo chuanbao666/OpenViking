@@ -79,6 +79,8 @@ class SanitizedCompileRequest(BaseModel):
     loop_turn: int | None = Field(default=None, ge=DEFAULT_SIMPLE_AGENT_ITERATIONS)
     # First task ID of an existing compile conversation, or None to start one.
     conversation_id: str | None = None
+    # Freeze the requested model with the task instead of borrowing later defaults.
+    model_name: str | None = None
 
 
 def has_directory_plan(changes: dict[str, Any] | None) -> bool:

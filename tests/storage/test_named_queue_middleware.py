@@ -60,6 +60,30 @@ class Handler(DequeueHandlerBase):
         return ProcessResult.success(data)
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+async def test_stable_message_id_recovers_lost_enqueue_reply(tmp_path, backend):
+    import ragfs_python
+
+    client = ragfs_python.RAGFSBindingClient()
+    options = {"backend": backend}
+    if backend == "sqlite":
+        options["db_path"] = str(tmp_path / "queue.db")
+    client.mount("queuefs", "/queue", options)
+    queue = NamedQueue(client, "/queue", "Test")
+    payload = {"_queue_message_id": "b2d2f8ef-0846-4d4b-a77d-f4cd5589bef5"}
+    try:
+        first = await queue.enqueue(payload, group_key="owner")
+        second = await queue.enqueue(payload, group_key="owner")
+        assert first == second == payload["_queue_message_id"]
+        assert await queue.size() == 1
+        message = await queue.dequeue_raw()
+        assert message["id"] == first
+        await queue.ack(first, message)
+        assert await queue.size() == 0
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("key", ["serial_key", "group_key"])
 async def test_keyed_enqueue_native_receipt_and_payload(key):
     import ragfs_python

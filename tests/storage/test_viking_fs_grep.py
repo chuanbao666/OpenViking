@@ -14,7 +14,7 @@ from openviking.storage.acl import AclEntry, AclLevel, AclMode, DirectAcl, Effec
 from openviking.storage.expr import And, PathScope, RawDSL
 from openviking.storage.viking_fs import _DEFAULT_GREP_FILE_CONCURRENCY, VikingFS
 from openviking.storage.viking_fs import _grep as grep_module
-from openviking_cli.exceptions import InvalidArgumentError, PermissionDeniedError
+from openviking_cli.exceptions import InvalidArgumentError, NotFoundError, PermissionDeniedError
 from openviking_cli.session.user_id import UserIdentifier
 from openviking_cli.utils.config.grep_config import GrepConfig
 from tests.utils.mock_agfs import MockLocalAGFS
@@ -212,17 +212,46 @@ async def test_collect_grep_files_skips_acl_denied_subtrees(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_grep_keeps_matches_when_listed_child_is_deleted(monkeypatch):
+    """已枚举的兄弟目录删除不能中断仍存在文件的grep。"""
+    viking_fs = VikingFS(agfs=_DummyAgfs())
+    root = "viking://resources"
+
+    async def ls(uri, node_limit, offset, ctx=None):
+        if uri == root:
+            return [
+                {"name": "deleted", "isDir": True},
+                {"name": "expected.md", "isDir": False},
+            ]
+        raise NotFoundError(uri, "directory")
+
+    monkeypatch.setattr(viking_fs, "stat", AsyncMock(return_value={"isDir": True}))
+    monkeypatch.setattr(viking_fs, "ls", ls)
+    monkeypatch.setattr(viking_fs, "read", AsyncMock(return_value=b"needle"))
+
+    result = await viking_fs._grep_encrypted(root, pattern="needle")
+
+    assert result["matches"] == [
+        {"line": 1, "uri": root + "/expected.md", "content": "needle"}
+    ]
+    assert result["files_scanned"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("uri", ["viking://", "viking://resources"])
-async def test_collect_grep_files_propagates_root_acl_denial(monkeypatch, uri):
+@pytest.mark.parametrize(
+    "error", [PermissionDeniedError("access denied"), NotFoundError("root")]
+)
+async def test_collect_grep_files_propagates_root_access_error(monkeypatch, uri, error):
     viking_fs = VikingFS(agfs=_DummyAgfs())
     monkeypatch.setattr(viking_fs, "stat", AsyncMock(return_value={"isDir": True}))
     monkeypatch.setattr(
         viking_fs,
         "ls",
-        AsyncMock(side_effect=PermissionDeniedError("access denied")),
+        AsyncMock(side_effect=error),
     )
 
-    with pytest.raises(PermissionDeniedError, match="access denied"):
+    with pytest.raises(type(error)):
         await viking_fs._collect_grep_files(
             uri,
             excluded_prefix=None,
@@ -251,20 +280,23 @@ async def test_collect_grep_files_propagates_later_page_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_collect_grep_files_propagates_later_page_acl_denial(monkeypatch):
+@pytest.mark.parametrize(
+    "error", [PermissionDeniedError("access revoked"), NotFoundError("child")]
+)
+async def test_collect_grep_files_propagates_later_page_access_error(monkeypatch, error):
     viking_fs = VikingFS(agfs=_DummyAgfs())
 
     async def fake_ls(uri, node_limit, offset, ctx=None):
         if uri == "viking://resources":
             return [{"name": "child", "isDir": True}]
         if offset:
-            raise PermissionDeniedError("access revoked", resource=uri)
+            raise error
         return [{"name": f"file_{index:04d}.md", "isDir": False} for index in range(node_limit)]
 
     monkeypatch.setattr(viking_fs, "stat", AsyncMock(return_value={"isDir": True}))
     monkeypatch.setattr(viking_fs, "ls", fake_ls)
 
-    with pytest.raises(PermissionDeniedError, match="access revoked"):
+    with pytest.raises(type(error)):
         await viking_fs._collect_grep_files(
             "viking://resources",
             excluded_prefix=None,
@@ -1066,7 +1098,8 @@ async def test_grep_stops_scheduling_later_batches_after_node_limit(monkeypatch)
         lambda uri, ctx=None: uri.replace("viking://", "/"),
     )
     monkeypatch.setattr(fs.agfs, "read", fake_agfs_read, raising=False)
-    monkeypatch.setattr(viking_fs_module, "_DEFAULT_GREP_FILE_CONCURRENCY", 2)
+    # 包模块是代理；直接修改真实模块，确保teardown恢复常量而非删除它。
+    monkeypatch.setattr(viking_fs_module._wrapped, "_DEFAULT_GREP_FILE_CONCURRENCY", 2)
 
     result = await fs.grep("viking://resources", pattern="match", node_limit=2)
 

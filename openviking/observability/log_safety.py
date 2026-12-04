@@ -36,6 +36,20 @@ def short_hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
+def safe_exception_frames(error: BaseException) -> str:
+    """只保留代码模块、函数和行号，不记录异常正文、源码或局部变量。"""
+    frames = []
+    current = error.__traceback__
+    while current is not None:
+        frame = current.tb_frame
+        module = frame.f_globals.get("__name__", "unknown")
+        function = frame.f_code.co_name
+        if isinstance(module, str) and _TEXT_ID.fullmatch(module) and _TEXT_ID.fullmatch(function):
+            frames.append(f"{module}:{function}:{current.tb_lineno}")
+        current = current.tb_next
+    return ",".join(frames[-24:])
+
+
 def safe_uri_for_log(uri: str) -> str:
     """Keep only the URI owner prefix, with an opaque locator for everything below it."""
     if re.fullmatch(r"viking://user/[A-Za-z0-9_.:-]+/hash/[0-9a-f]{8}", uri):

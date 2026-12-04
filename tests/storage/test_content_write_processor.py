@@ -80,7 +80,8 @@ async def test_content_write_processor_recovers_checkpoint(monkeypatch, operatio
         )
         assert restored is not None
         assert restored.result is not None
-        assert restored.result["overview_status"] == "skipped"
+        # checkpoint应保留refresh返回值；当前终态投影只派生semantic/vector状态。
+        assert restored.result["overview_status"] == "queued"
         assert restored.result["vector_status"] == (
             "complete" if operation == "ensure_directory_index" else "skipped"
         )

@@ -37,7 +37,7 @@ from openviking.core.namespace import canonical_session_uri
 from openviking.core.peer_id import normalize_peer_id, safe_peer_id
 from openviking.message import Message, Part
 from openviking.message.part import TextPart, ToolPart
-from openviking.observability.log_safety import safe_uri_for_log, short_hash
+from openviking.observability.log_safety import safe_exception_frames, safe_uri_for_log, short_hash
 from openviking.privacy.sanitizer import PrivacySanitizer
 from openviking.privacy.service import UserPrivacyConfigService
 from openviking.privacy.session_extractor import extract_and_store_session_privacy
@@ -87,6 +87,8 @@ from openviking.session.working_memory import (
     WM_UPDATE_TOOL,
 )
 from openviking.storage.abstract_overview import render_abstract_overview
+from openviking.storage.errors import LockAcquisitionError
+from openviking.storage.queuefs.delivery_lease import DeliveryLeaseLost
 from openviking.telemetry import get_current_telemetry, tracer
 from openviking.utils.model_retry import is_retryable_api_error, retry_async
 from openviking.utils.time_utils import get_current_timestamp
@@ -1353,7 +1355,14 @@ class Session:
             from openviking.service.task_tracker import get_task_tracker
 
             tracker = get_task_tracker()
-            if not task_id or not await tracker.has_work(str(task_id)):
+            from openviking.service.session_commit_recovery import PUBLICATION_KEY
+
+            owner = {"account_id": self.ctx.account_id, "user_id": self.ctx.user.user_id}
+            auth = await tracker.get_task_auth(str(task_id), **owner) if task_id else {}
+            durable_intent = auth.get(PUBLICATION_KEY)
+            if not task_id or not (
+                await tracker.has_work(str(task_id)) or durable_intent == queue_message
+            ):
                 error = "Phase 1 has no QueueFS work to resume"
                 await self._write_failed_marker(
                     archive_uri,
@@ -1389,6 +1398,19 @@ class Session:
 
             live_ids = [message.id for message in live_messages]
             archived_only_ids = set(archived_ids) - set(retained_ids)
+            original_ids = marker.get("original_message_ids")
+            if isinstance(original_ids, list) and live_ids[: len(original_ids)] == original_ids:
+                archived = await self._archives.read_messages(archive_uri)
+                if [message.id for message in archived] != archived_ids:
+                    await self._write_failed_marker(
+                        archive_uri, stage="phase1_recovery",
+                        error="Archive raw does not match the persisted intent",
+                    )
+                    return False
+                # 进程停在根文件改写前；只移除已归档 ID，保留并发追加的尾部。
+                live_messages = [m for m in live_messages if m.id not in archived_only_ids]
+                await self._write_to_agfs_async(messages=live_messages)
+                live_ids = [message.id for message in live_messages]
             phase1_applied = live_ids[
                 : len(retained_ids)
             ] == retained_ids and not archived_only_ids.intersection(live_ids)
@@ -1497,8 +1519,8 @@ class Session:
         Phase 1 (Archive prep, path-lock protected): Split messages into
         archive/retain parts, persist a recoverable intent and archive raw,
         then publish the retained root state with ``phase1.status=ready``.
-        Task registration and QueueFS publication happen after the Session
-        lock under a short archive publication lease. Uses a distributed
+        Task intent is persisted before root mutation; QueueFS publication
+        happens after the Session lock under a short archive lease. Uses a distributed
         filesystem lock across workers and processes.
         Phase 2 (Memory extraction): Runs through the persistent QueueFS queue.
 
@@ -1528,8 +1550,12 @@ class Session:
 
         Returns a task_id for tracking Phase 2 progress.
         """
+        from openviking.service.session_commit_recovery import (
+            PUBLICATION_KEY,
+            publish_session_commit,
+        )
         from openviking.service.task_tracker import get_task_tracker
-        from openviking.storage.queuefs import QueueManager, get_queue_manager
+        from openviking.service.task_work_index import prepare_task_payload
         from openviking.storage.queuefs.session_commit_msg import SessionCommitMsg
 
         if reset_context and (keep_recent_count != 0 or retention_mode is not None):
@@ -1780,12 +1806,27 @@ class Session:
                 summary_token_ratio=effective_summary_ratio,
                 reasoning_effort=reasoning_effort,
             )
-            phase1_stage = "phase1_persist"
+            with bind_task_context(
+                task_id, self.ctx.account_id, self.ctx.user.user_id, task_type="session_commit"
+            ):
+                queue_payload, _ = prepare_task_payload(queue_msg.to_dict())
+            queue_payload.update(
+                _queue_message_id=str(uuid4()), _task_recoverable_publish=True
+            )
+            tracker = get_task_tracker()
+            phase1_stage = "task_tracker_create"
             try:
+                # 先持久保存任务意图，再改变根文件；SQL/队列中断可用同一 ID 修复。
+                await tracker.create(
+                    "session_commit", resource_id=self.session_id,
+                    account_id=self.ctx.account_id, user_id=self.ctx.user.user_id,
+                    task_id=task_id, auth={PUBLICATION_KEY: queue_payload},
+                )
+                phase1_stage = "phase1_persist"
                 archive_persist_tasks = [
                     self._write_phase1_marker(
                         archive_uri,
-                        queue_message=queue_msg.to_dict(),
+                        queue_message=queue_payload,
                         original_messages=original_messages,
                         archived_messages=messages_to_archive,
                         retained_messages=retained_messages,
@@ -1917,56 +1958,18 @@ class Session:
             "session messages archived total=%d uri=%s",
             len(messages_to_archive),
             safe_uri_for_log(archive_uri),
-        )  # Registration and enqueue must not hold the session lock or roll back
-        # published Phase 1. Task must exist before middleware registers Queue Work.
-        tracker = get_task_tracker()
+        )  # Queue publication must not hold the session lock or roll back Phase 1.
         try:
             try:
-                await tracker.create(
-                    "session_commit",
-                    resource_id=self.session_id,
-                    account_id=self.ctx.account_id,
-                    user_id=self.ctx.user.user_id,
-                    task_id=task_id,
-                )
+                await publish_session_commit(tracker, queue_payload)
             except Exception as exc:
-                error = map_exception(exc) or InternalError(str(exc))
-                error.details.update(
-                    task_id=task_id,
-                    archive_uri=archive_uri,
-                    archived=True,
-                    stage="task_tracker_create",
-                )
-                raise error
-
-            try:
-                with bind_task_context(
-                    task_id,
-                    self.ctx.account_id,
-                    self.ctx.user.user_id,
-                    task_type="session_commit",
-                ):
-                    await get_queue_manager().enqueue(
-                        QueueManager.SESSION_COMMIT,
-                        queue_msg.to_dict(),
-                        group_key=queue_msg.queue_group_key,
-                    )
-            except Exception as exc:
-                try:
-                    await tracker.fail(
-                        task_id,
-                        str(exc),
-                        account_id=self.ctx.account_id,
-                        user_id=self.ctx.user.user_id,
-                    )
-                except Exception:
-                    logger.error("session task failure persistence failed task_id=%s", task_id)
                 error = map_exception(exc) or InternalError(str(exc))
                 error.details.update(
                     task_id=task_id,
                     archive_uri=archive_uri,
                     archived=True,
                     stage="queue_enqueue",
+                    recovery_pending=True,
                 )
                 raise error
         finally:
@@ -3151,6 +3154,18 @@ class Session:
                     error="session commit cancelled",
                 )
             raise
+        except DeliveryLeaseLost:
+            # 失效执行者不得留下失败归档或覆盖新执行者的 Task 终态。
+            raise
+        except LockAcquisitionError as exc:
+            # 崩溃后PathLock可能晚于队列租约失效，保留归档进度供原Work重试。
+            logger.warning(
+                "session memory extraction lock busy session_hash=%s frames=%s",
+                short_hash(str(self.session_id)),
+                safe_exception_frames(exc),
+                extra={"error_type": type(exc).__name__},
+            )
+            raise
         except Exception as e:
             telemetry.set_error("session.commit.phase2", type(e).__name__, str(e))
             snapshot = telemetry.finish("error")
@@ -3167,9 +3182,10 @@ class Session:
                 task_id, str(e), account_id=self.ctx.account_id, user_id=self.ctx.user.user_id
             )
             logger.error(
-                "session memory extraction failed session_hash=%s error_type=%s",
+                "session memory extraction failed session_hash=%s error_type=%s frames=%s",
                 short_hash(str(self.session_id)),
                 type(e).__name__,
+                safe_exception_frames(e),
                 extra={"error_type": type(e).__name__},
             )
 

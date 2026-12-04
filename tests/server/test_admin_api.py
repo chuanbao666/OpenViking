@@ -4851,13 +4851,15 @@ async def test_acl_principals_are_account_scoped(acl_account_client, monkeypatch
         await fs.read(uri, ctx=other)
     before = deepcopy(backend.records)
     response = await mutate("user:bob")
-    assert response.status_code == 400, response.text
-    assert "cross-account" in response.json()["error"]["message"]
+    assert response.status_code == (200 if operation == "revoke" else 400), response.text
+    if operation != "revoke":
+        assert "cross-account" in response.json()["error"]["message"]
     assert backend.records == before
 
     for principal in ("user:missing", "group:missing", "group:outsiders"):
         response = await mutate(principal)
-        assert response.status_code == 400, response.text
+        assert response.status_code == (200 if operation == "revoke" else 400), response.text
+        assert backend.records == before
     await manager.create_group("acct", "readers")
     for principal in ("user:carol", "user:*", "group:readers"):
         response = await mutate(principal)
@@ -4894,6 +4896,9 @@ async def test_acl_principals_are_account_scoped(acl_account_client, monkeypatch
     await fs.revoke_acl(uri, "user:carol", ctx=owner)
     with pytest.raises(PermissionDeniedError):
         await fs.read(uri, ctx=local)
+    before_revoke = deepcopy(backend.records)
+    await fs.revoke_acl(uri, "user:does-not-exist", ctx=owner)
+    assert backend.records == before_revoke
     # An identical user id in both accounts still refers only to the local member.
     await manager.register_user("acct", "bob")
     response = await mutate("user:bob")

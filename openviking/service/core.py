@@ -140,6 +140,7 @@ class OpenVikingService:
         self._watch_manager: Optional[WatchManager] = None
         self._watch_runtime: Optional[WatchRuntime] = None
         self._session_auto_commit_scheduler: Optional[SessionAutoCommitScheduler] = None
+        self._session_commit_recovery = None
         self._rule_cleanup_scheduler: Optional[RuleCleanupScheduler] = None
         self._expiry_runtime: Optional["ExpiryRuntime"] = None
         self._ttl_adapter: Optional["TTLAdapter"] = None
@@ -212,6 +213,7 @@ class OpenVikingService:
             max_concurrent_reindex=config.queue_workers.reindex.max_concurrent,
             max_concurrent_session_commit=config.queue_workers.session_commit.max_concurrent,
             max_concurrent_external_task=config.queue_workers.external_task.max_concurrent,
+            drain_timeout_seconds=config.queue_workers.drain_timeout_seconds,
             binding_config=binding_config,
             git_config=config.git,
             service_name=config.service_name,
@@ -231,6 +233,7 @@ class OpenVikingService:
         *,
         git_config: Optional[GitConfig] = None,
         service_name: str = DEFAULT_SERVICE_NAME,
+        drain_timeout_seconds: float = 30.0,
     ) -> None:
         """Initialize storage resources."""
         from openviking.utils.agfs_utils import RagfsBindingConfig, create_agfs_client
@@ -248,6 +251,7 @@ class OpenVikingService:
                 mount_point=queue_mount_point,
                 max_concurrent_embedding=max_concurrent_embedding,
                 max_concurrent_semantic=max_concurrent_semantic,
+                drain_timeout_seconds=drain_timeout_seconds,
                 max_concurrent_external_parse=max_concurrent_external_parse,
                 max_concurrent_add_resource=max_concurrent_add_resource,
                 max_concurrent_reindex=max_concurrent_reindex,
@@ -994,6 +998,10 @@ class OpenVikingService:
                 tracker, self._queue_manager.EXTERNAL_TASK
             )
             await self._external_task_service.restore_tasks(restored_tasks)
+            from openviking.service.session_commit_recovery import SessionCommitRecovery
+
+            self._session_commit_recovery = SessionCommitRecovery(self._session_service)
+            await self._session_commit_recovery.recover(warm_file_store=True)
 
         self._recovered = True
 
@@ -1107,6 +1115,8 @@ class OpenVikingService:
         """Start queue workers and TTL maintenance after guards are installed."""
         if self._queue_manager is not None:
             self._queue_manager.start()
+        if self._session_commit_recovery is not None:
+            await self._session_commit_recovery.start()
 
     async def start_background(self, *, queue_worker: bool = True, scheduler: bool = True) -> None:
         """Activate selected execution roles after dependency wiring and recovery."""
@@ -1184,6 +1194,9 @@ class OpenVikingService:
 
     async def stop_queue_worker(self) -> None:
         """Stop callbacks, then drain writers while reporting remains available."""
+        recovery = getattr(self, "_session_commit_recovery", None)
+        if recovery is not None:
+            await recovery.stop()
         if getattr(self, "_expiry_runtime", None) is not None:
             await self._expiry_runtime.stop_roles(keep_reporting=True)
         if self._queue_manager:
@@ -1244,6 +1257,7 @@ class OpenVikingService:
         self._compile_scheduler = None
         self._watch_runtime = None
         self._session_auto_commit_scheduler = None
+        self._session_commit_recovery = None
         self._rule_cleanup_scheduler = None
         if self._queue_manager:
             await asyncio.to_thread(self._queue_manager.stop)

@@ -36,6 +36,13 @@ with startup_gc_freeze(False):
     assert gc.get_freeze_count() == initial
 # This subprocess owns its GC state, including any interpreter startup freeze.
 gc.unfreeze()
+class FrozenNode:
+    pass
+sentinel = FrozenNode()
+sentinel.cycle = sentinel
+def still_frozen():
+    # 冻结不阻止引用计数释放其他对象；检查同一存活对象是否仍在永久代。
+    return all(item is not sentinel for item in gc.get_objects())
 with pytest.raises(ValueError, match="lifespan failed"):
     with startup_gc_freeze(True):
         assert gc.get_freeze_count() > 0
@@ -51,8 +58,8 @@ with pytest.raises(ValueError, match="lifespan failed"):
         assert reference() is None
         frozen_count = gc.get_freeze_count()
         with startup_gc_freeze(True):
-            assert gc.get_freeze_count() == frozen_count
-        assert gc.get_freeze_count() == frozen_count
+            assert still_frozen()
+        assert still_frozen()
         raise ValueError("lifespan failed")
 assert gc.get_freeze_count() == 0
 with startup_gc_freeze(True):
@@ -63,9 +70,9 @@ frozen_count = gc.get_freeze_count()
 try:
     with pytest.raises(ValueError, match="skipped lifespan failed"):
         with startup_gc_freeze(True):
-            assert gc.get_freeze_count() == frozen_count
+            assert still_frozen()
             raise ValueError("skipped lifespan failed")
-    assert gc.get_freeze_count() == frozen_count
+    assert still_frozen()
 finally:
     gc.unfreeze()
 with startup_gc_freeze(True):

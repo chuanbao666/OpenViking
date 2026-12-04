@@ -759,6 +759,7 @@ pub trait FileSystem: Send + Sync + Any {
 
             let rel_path = relative_match_file(base_path, &entry_path);
 
+            let subtree_start = result.len();
             if entry.is_dir || !directories_only {
                 result.push(TreeEntry {
                     path: entry_path.clone(),
@@ -769,18 +770,27 @@ pub trait FileSystem: Send + Sync + Any {
             }
 
             if entry.is_dir {
-                self.tree_directory_internal(
-                    base_path,
-                    &entry_path,
-                    show_hidden,
-                    node_limit,
-                    level_limit,
-                    sort_by,
-                    sort_order,
-                    directories_only,
-                    result,
-                )
-                .await?;
+                let traversal = self
+                    .tree_directory_internal(
+                        base_path,
+                        &entry_path,
+                        show_hidden,
+                        node_limit,
+                        level_limit,
+                        sort_by,
+                        sort_order,
+                        directories_only,
+                        result,
+                    )
+                    .await;
+                match traversal {
+                    // 目录枚举后可能被并发删除或替换；只忽略消失的子树。
+                    Err(Error::NotFound(_) | Error::NotADirectory(_)) => {
+                        result.truncate(subtree_start);
+                    }
+                    Err(error) => return Err(error),
+                    Ok(()) => {}
+                }
             }
         }
 
@@ -837,6 +847,8 @@ mod tests {
         dirs: HashMap<String, Vec<(String, bool)>>,
         /// Map: file path -> utf-8 content
         files: HashMap<String, String>,
+        /// Simulate a directory disappearing or losing access after enumeration.
+        read_errors: HashMap<String, &'static str>,
     }
 
     impl TreeFS {
@@ -906,6 +918,13 @@ mod tests {
             sort_by: Option<ListSortBy>,
             sort_order: Option<SortOrder>,
         ) -> Result<Vec<FileInfo>> {
+            if let Some(error) = self.read_errors.get(path) {
+                return Err(match *error {
+                    "missing" => Error::NotFound(path.to_string()),
+                    "replaced" => Error::NotADirectory(path.to_string()),
+                    _ => Error::PermissionDenied(path.to_string()),
+                });
+            }
             let entries = self.dirs.get(path).cloned().unwrap_or_default();
             let entries = entries
                 .into_iter()
@@ -1452,6 +1471,34 @@ mod tests {
 
         assert_eq!(glob_rel_paths(&page), vec!["sub/nested.md", "top.md"]);
         assert!(page.next_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_glob_skips_disappeared_subtree_but_preserves_other_failures() {
+        for error in ["missing", "replaced", "denied"] {
+            let mut fs = TreeFS::default()
+                .with_dir_entries("/root", vec![("deleted", true), ("keep.md", false)]);
+            fs.read_errors.insert("/root/deleted".to_string(), error);
+            let page = fs
+                .glob_directory("/root", "**/*", false, None, None, None)
+                .await;
+            if error == "denied" {
+                assert!(matches!(page, Err(Error::PermissionDenied(_))));
+            } else {
+                assert_eq!(glob_rel_paths(&page.unwrap()), vec!["keep.md"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_missing_query_root_remains_not_found() {
+        let mut fs = TreeFS::default();
+        fs.read_errors.insert("/root".to_string(), "missing");
+        assert!(matches!(
+            fs.glob_directory("/root", "**/*", false, None, None, None)
+                .await,
+            Err(Error::NotFound(_))
+        ));
     }
 
     #[tokio::test]

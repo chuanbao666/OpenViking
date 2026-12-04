@@ -163,7 +163,10 @@ def test_execution_request_rejects_ambiguous_or_legacy_controls(payload, errors,
 
 
 def test_named_execution_guides_mixed_requests_before_validating_inputs():
-    with pytest.raises(ValidationError, match="send compile_name and optional args to POST"):
+    with pytest.raises(
+        ValidationError,
+        match=r"send compile_name and optional args\.owner_user_id or args\.session-id to POST",
+    ):
         CompileRequest.model_validate({"compile_name": "jj", "from": None})
 
 

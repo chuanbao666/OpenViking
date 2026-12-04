@@ -85,6 +85,19 @@ async def enqueue_task(queue, tracker, transport, task_id="task-1"):
     return {"id": "message-1", "data": transport.write.await_args.args[1].decode()}
 
 
+@pytest.mark.parametrize("failure", [RuntimeError("reply lost"), asyncio.CancelledError()])
+async def test_recoverable_publication_retains_registered_work(tracked_queue, failure):
+    queue, tracker, transport = tracked_queue
+    await create_task(tracker)
+    transport.write.side_effect = failure
+    payload = {"_task_work_id": "stable-work", "_task_recoverable_publish": True}
+    with bind_task_context("task-1", **OWNER):
+        with pytest.raises(type(failure)):
+            await queue.enqueue(payload)
+    assert await tracker.get_work_state("task-1", "stable-work", **OWNER) is WorkState.PENDING
+    assert (await tracker.get("task-1", **OWNER)).error is None
+
+
 def test_log_correlation_uses_bound_task_and_telemetry() -> None:
     telemetry = OperationTelemetry(operation="add_resource_job", enabled=True)
 

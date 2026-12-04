@@ -77,7 +77,11 @@ class TestOpenAPIAuth:
                     to=request.to,
                 )
 
-            async def get_task(self, task_id, *, principal_scope, include_recovery_proof=False):
+            async def get_task(
+                self, task_id, *, principal_scope, include_recovery_proof=False, connection=None
+            ):
+                if include_recovery_proof:
+                    assert connection in (None, {})
                 if task_id != "cmp_test" or principal_scope != self.scope:
                     return None
                 return self.task
@@ -173,7 +177,10 @@ class TestOpenAPIAuth:
                     to=request.to,
                 )
 
-            async def get_task(self, task_id, *, principal_scope, include_recovery_proof=False):
+            async def get_task(
+                self, task_id, *, principal_scope, include_recovery_proof=False, connection=None
+            ):
+                assert connection in (None, {})
                 if task_id != "cmp_dev" or principal_scope != self.scope:
                     return None
                 return {

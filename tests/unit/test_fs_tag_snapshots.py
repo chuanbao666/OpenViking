@@ -6,6 +6,7 @@ import pytest
 
 from openviking.server.identity import RequestContext, Role
 from openviking.service.fs_service import FSService
+from openviking.storage.abstract_overview import parse_abstract_overview, render_abstract_overview
 from openviking.storage.collection_schemas import CollectionSchemas
 from openviking_cli.exceptions import ConflictError, InvalidArgumentError
 from openviking_cli.session.user_id import UserIdentifier
@@ -238,3 +239,88 @@ async def test_compile_target_query_failure_prevents_writes(snapshot_service, su
 
     assert all(call.kwargs["ctx"] is ctx for call in store.scroll.await_args_list)
     vfs.mkdir.assert_not_awaited()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+async def test_compile_target_repairs_empty_generated_abstract_and_waits_for_index(
+    snapshot_service, monkeypatch, indexed
+):
+    service, vfs, ctx = snapshot_service
+    uri = "viking://resources/output"
+    metadata = {
+        "source": {"kind": "resource", "uri": "viking://resources/source"},
+        "generated_by": {"component": "compile", "trigger": "test"},
+    }
+    summaries = {
+        uri + "/.abstract.md": render_abstract_overview(0, uri, "", metadata),
+        uri + "/.overview.md": render_abstract_overview(1, uri, "Overview", metadata),
+    }
+    vfs.read_file = AsyncMock(side_effect=lambda path, **kw: summaries[path])
+
+    async def write(path, raw, **kwargs):
+        assert kwargs["lease_ref"] == {"owner": "repair"}
+        summaries[path] = raw
+
+    vfs.write_file = AsyncMock(side_effect=write)
+    vfs._async_agfs.pathlock_acquire_tree = AsyncMock(return_value={"owner": "repair"})
+    service._directory_index_records = AsyncMock(
+        return_value=[
+            {"id": str(level), "level": level, "search_tags": ["compile_target=true"]}
+            for level in (0, 1)
+        ]
+        if indexed
+        else []
+    )
+    store = vfs._get_vector_store()
+    store.get_strict = AsyncMock(
+        return_value=[
+            {"id": "0", "level": 0, "abstract": ""},
+            {"id": "1", "level": 1, "abstract": "Overview"},
+        ]
+        if indexed
+        else []
+    )
+    vectorize = AsyncMock(return_value={0} if indexed else {0, 1})
+    monkeypatch.setattr("openviking.service.fs_service.vectorize_directory_meta", vectorize)
+    progress = {}
+
+    assert not await service.finalize_compile_directories(uri, ctx, progress=progress)
+
+    repaired = parse_abstract_overview(summaries[uri + "/.abstract.md"])
+    assert repaired.body.strip() == "This is the compile generated folder"
+    assert repaired.metadata == {"directory": uri + "/", **metadata}
+    assert progress["repaired_abstract"]
+    assert vectorize.await_args.kwargs["include_abstract"]
+    assert vectorize.await_args.kwargs["include_overview"] is (not indexed)
+    vfs._async_agfs.pathlock_release.assert_awaited_once()
+
+    if indexed:
+        # 写入后、进度重排前崩溃，仍须从旧空索引识别修复尚未完成。
+        assert not await service.finalize_compile_directories(uri, ctx, progress={})
+        assert vectorize.await_count == 2
+
+    service._directory_index_records.return_value = [
+        {"id": str(level), "level": level, "search_tags": ["compile_target=true"]}
+        for level in (0, 1)
+    ]
+    store.get_strict.return_value = [
+        {"id": str(level), "level": level, "abstract": body}
+        for level, body in ((0, repaired.body.strip()), (1, "Overview"))
+    ]
+    assert await service.finalize_compile_directories(uri, ctx, progress=progress)
+    assert vfs.write_file.await_count == 1
+    assert vectorize.await_count == (2 if indexed else 1)
+
+
+async def test_compile_target_does_not_overwrite_empty_manual_abstract(snapshot_service):
+    service, vfs, ctx = snapshot_service
+    uri = "viking://resources/output"
+    vfs.read_file = AsyncMock(
+        return_value=render_abstract_overview(0, uri, "", {"maintenance": "manual"})
+    )
+    vfs.write_file = AsyncMock()
+    vfs._async_agfs.pathlock_acquire_tree = AsyncMock(return_value={})
+    with pytest.raises(InvalidArgumentError, match="Directory summary is empty"):
+        await service.finalize_compile_directories(uri, ctx, progress={})
+    vfs.write_file.assert_not_awaited()
+    vfs._async_agfs.pathlock_release.assert_awaited_once()

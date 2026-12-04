@@ -8,6 +8,7 @@ All queues are managed through NamedQueue.
 import asyncio
 import atexit
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Set, Union
 
 from openviking.observability.log_safety import safe_path_for_log, short_hash
@@ -45,6 +46,7 @@ def init_queue_manager(
     max_concurrent_external_task: int = 10,
     *,
     middlewares: Sequence[QueueMiddleware] = (),
+    drain_timeout_seconds: float = 30.0,
 ) -> "QueueManager":
     """Initialize QueueManager singleton.
 
@@ -73,6 +75,7 @@ def init_queue_manager(
         max_concurrent_session_commit=max_concurrent_session_commit,
         max_concurrent_external_task=max_concurrent_external_task,
         middlewares=middlewares,
+        drain_timeout_seconds=drain_timeout_seconds,
     )
     return _instance
 
@@ -122,6 +125,7 @@ class QueueManager:
         max_concurrent_external_task: int = 10,
         *,
         middlewares: Sequence[QueueMiddleware] = (),
+        drain_timeout_seconds: float = 30.0,
     ):
         """Initialize QueueManager."""
         self._agfs = agfs
@@ -134,6 +138,7 @@ class QueueManager:
         self._max_concurrent_reindex = max_concurrent_reindex
         self._max_concurrent_session_commit = max_concurrent_session_commit
         self._max_concurrent_external_task = max_concurrent_external_task
+        self._drain_timeout_seconds = drain_timeout_seconds
         self._queues: Dict[str, NamedQueue] = {}
         self._started = False
         self._queue_threads: Dict[str, threading.Thread] = {}
@@ -337,39 +342,10 @@ class QueueManager:
         """
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        poll_interval = (
-            self._REQUEUE_POLL_INTERVAL
-            if queue.name in {self.SESSION_COMMIT, self.EXTERNAL_TASK}
-            else self._poll_interval
-        )
         try:
-            if max_concurrent > 1:
-                loop.run_until_complete(
-                    self._worker_async_concurrent(queue, stop_event, max_concurrent)
-                )
-            else:
-                while not stop_event.is_set():
-                    try:
-                        queue_size = loop.run_until_complete(queue.size())
-                        if queue.has_dequeue_handler() and queue_size > 0:
-                            data = loop.run_until_complete(queue.dequeue())
-                            if data is not None:
-                                logger.debug(
-                                    "Dequeued message from %s", short_hash(str(queue.name))
-                                )
-                            if queue.name in {self.SESSION_COMMIT, self.EXTERNAL_TASK}:
-                                stop_event.wait(poll_interval)
-                        else:
-                            stop_event.wait(poll_interval)
-                    except asyncio.CancelledError:
-                        if not stop_event.is_set():
-                            raise
-                        break
-                    except Exception as e:
-                        logger.info(
-                            "Worker error for %s: %s", short_hash(str(queue.name)), type(e).__name__
-                        )
-                        stop_event.wait(poll_interval)
+            loop.run_until_complete(
+                self._worker_async_concurrent(queue, stop_event, max_concurrent)
+            )
         finally:
             # Consumers may own timers and async generators in addition to
             # their active queue deliveries. Finish them on the worker loop.
@@ -427,10 +403,17 @@ class QueueManager:
             active_tasks = {t for t in active_tasks if not t.done()}
 
             # While capacity remains, keep draining the queue
-            while len(active_tasks) < max_concurrent:
+            while len(active_tasks) < max_concurrent and not stop_event.is_set():
                 if not queue.has_dequeue_handler():
                     break
-                data = await queue.dequeue_raw()
+                try:
+                    data = await queue.dequeue_raw()
+                except Exception as exc:
+                    logger.info(
+                        "Queue receive failed queue=%s error_type=%s",
+                        short_hash(str(queue.name)), type(exc).__name__,
+                    )
+                    break
                 if data is None:
                     break
                 task = asyncio.create_task(process_one(data))
@@ -448,7 +431,7 @@ class QueueManager:
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*active_tasks, return_exceptions=True),
-                    timeout=5.0,
+                    timeout=self._drain_timeout_seconds,
                 )
             except asyncio.TimeoutError as _log_error:
                 logger.info(
@@ -469,8 +452,10 @@ class QueueManager:
         if self.EMBEDDING not in self._queue_threads:
             self._embedding_worker_stopped.set()
         alive_workers = []
+        # 所有线程共同排空，避免队列数成倍放大退出等待。
+        deadline = time.monotonic() + self._drain_timeout_seconds + 10.0
         for name, thread in self._queue_threads.items():
-            thread.join(timeout=10.0)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if thread.is_alive():
                 logger.info("Worker thread %s did not exit in time", short_hash(str(name)))
                 alive_workers.append(name)

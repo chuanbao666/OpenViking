@@ -14,6 +14,8 @@ from openviking.service.task_store import PersistentTaskStore
 from openviking.service.task_tracker import TaskStatus, TaskTracker, set_task_tracker
 from openviking.session.memory_policy import MemoryPolicy
 from openviking.session.session import Session, SessionMeta
+from openviking.storage.errors import LockAcquisitionError
+from openviking.storage.queuefs.process_result import ProcessOutcome
 from openviking.storage.queuefs.session_commit_msg import SessionCommitMsg
 from openviking.storage.queuefs.session_commit_processor import SessionCommitProcessor
 from tests.test_task_tracker import _FakeAgfs
@@ -223,6 +225,39 @@ async def test_phase2_cancellation_marks_archive_only_when_requested(
 
 
 @pytest.mark.asyncio
+async def test_phase2_lock_contention_retains_archive_and_original_task(monkeypatch):
+    tracker = TaskTracker(_TaskStore())
+    await tracker.create("session_commit", account_id="default", user_id="default", task_id="task-1")
+    await tracker.start("task-1", account_id="default", user_id="default")
+    monkeypatch.setattr("openviking.service.task_tracker.get_task_tracker", lambda: tracker)
+    files = {}
+    session = Session(viking_fs=_MemoryVikingFS(files), session_id="session-1")
+    archive_uri = "viking://user/default/sessions/session-1/history/archive_001"
+    monkeypatch.setattr(session, "_prepare_phase2_archive_messages",
+                        AsyncMock(side_effect=LockAcquisitionError("lock acquire timed out after 0ms")))
+    with pytest.raises(LockAcquisitionError):
+        await session._run_memory_extraction(task_id="task-1", archive_uri=archive_uri,
+                                             messages=[], first_message_id="", last_message_id="",
+                                             memory_policy=None)
+    assert f"{archive_uri}/.failed.json" not in files
+    task = await tracker.get("task-1", account_id="default", user_id="default")
+    assert task.status is TaskStatus.RUNNING
+
+    processor = SessionCommitProcessor(SimpleNamespace())
+    monkeypatch.setattr("openviking.storage.queuefs.session_commit_processor.get_task_tracker",
+                        lambda: tracker)
+    monkeypatch.setattr(processor, "_process",
+                        AsyncMock(side_effect=LockAcquisitionError("lock acquire timed out after 0ms")))
+    monkeypatch.setattr("openviking.storage.queuefs.session_commit_processor.asyncio.sleep", AsyncMock())
+    msg = SessionCommitMsg(task_id="task-1", session_id="session-1",
+                           session_uri=session.uri, archive_uri=archive_uri,
+                           user={"account_id": "default", "user_id": "default", "agent_id": "default"})
+    result = await processor.on_dequeue(msg.to_dict())
+    assert result.outcome is ProcessOutcome.RETRY
+    assert (await tracker.get("task-1", account_id="default", user_id="default")).status is TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
 async def test_resume_queued_commit_preserves_live_state_when_statistics_are_unavailable(
     monkeypatch,
 ):
@@ -269,12 +304,12 @@ async def test_resume_queued_commit_preserves_live_state_when_statistics_are_una
     tracker = TaskTracker(_TaskStore())
     monkeypatch.setattr("openviking.service.task_tracker._instance", tracker)
     monkeypatch.setattr(session, "_generate_archive_summary_async", summarize)
-    monkeypatch.setattr(
-        "openviking.session.session.get_openviking_config",
-        lambda: SimpleNamespace(
-            memory=SimpleNamespace(extraction_enabled=True, session_skill_extraction_enabled=False)
-        ),
+    config = SimpleNamespace(
+        memory=SimpleNamespace(extraction_enabled=True, session_skill_extraction_enabled=False),
+        output_language_override="",
     )
+    monkeypatch.setattr("openviking.session.session.get_openviking_config", lambda: config)
+    monkeypatch.setattr("openviking.config.generation.get_openviking_config", lambda: config)
     message = SessionCommitMsg(
         task_id="task-1",
         session_id=session.session_id,

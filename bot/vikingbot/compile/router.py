@@ -119,13 +119,17 @@ def register_runtime_task_routes(
         auth: Any,
         *,
         cancel: bool,
+        recover: bool = True,
     ) -> dict[str, Any]:
-        principal_scope = await channel._resolve_request_principal(http_request, auth)
+        connection, principal_scope = await channel._resolve_request_identity(http_request, auth)
         if cancel:
             task = await service.cancel_task(body.session_id, principal_scope=principal_scope)
         else:
             task = await service.get_task(
-                body.session_id, principal_scope=principal_scope, include_recovery_proof=True
+                body.session_id,
+                principal_scope=principal_scope,
+                include_recovery_proof=True,
+                connection=(connection or {}) if recover else None,
             )
         if task is None:
             raise HTTPException(
@@ -166,7 +170,7 @@ def register_runtime_task_routes(
         auth: Any = Depends(verify_gateway_request),
     ) -> dict[str, Any]:
         """Validate access to the session and acknowledge archival without modifying it."""
-        await load_session(body, http_request, auth, cancel=False)
+        await load_session(body, http_request, auth, cancel=False, recover=False)
         return {}
 
 

@@ -54,6 +54,9 @@ from openviking.storage.vectordb_adapters.base import (
     VIKINGDB_TEXT_FIELD_BYTE_LIMIT,
     _truncate_text_field,
 )
+from openviking.storage.vectordb_adapters.vikingdb_private_adapter import (
+    VikingDBPrivateCollectionAdapter,
+)
 from openviking.storage.viking_vector_index_backend import (
     VIKINGDB_CONTENT_MAX_SIZE,
     UpsertOptions,
@@ -1495,6 +1498,33 @@ def test_private_vikingdb_collection_raises_on_data_api_error(monkeypatch):
     assert exc_info.value.error_type == "http_client_error"
     assert exc_info.value.retryable is False
     assert exc_info.value.action == "/api/vikingdb/data/upsert"
+
+
+@pytest.mark.parametrize("status", [403, 503])
+def test_private_collection_metadata_errors_are_not_missing_collections(monkeypatch, status):
+    adapter = VikingDBPrivateCollectionAdapter(
+        host="http://vikingdb.example.com", headers={},
+        project_name="default", collection_name="context", index_name="default",
+    )
+    error = {"ResponseMetadata": {"Error": {"Code": "AccessDenied", "Message": "denied"}}}
+    response = SimpleNamespace(status_code=status, text=json.dumps(error), json=lambda: error)
+    monkeypatch.setattr(adapter, "_client", lambda: SimpleNamespace(do_req=lambda *args, **kwargs: response))
+    with pytest.raises(VikingDBException) as exc:
+        adapter._fetch_collection_meta()
+    assert exc.value.status_code == status
+    assert exc.value.code == "AccessDenied"
+    assert exc.value.retryable is (status >= 500)
+
+
+def test_private_collection_metadata_404_is_missing_collection(monkeypatch):
+    adapter = VikingDBPrivateCollectionAdapter(
+        host="http://vikingdb.example.com", headers={},
+        project_name="default", collection_name="context", index_name="default",
+    )
+    monkeypatch.setattr(adapter, "_client", lambda: SimpleNamespace(
+        do_req=lambda *args, **kwargs: SimpleNamespace(status_code=404)
+    ))
+    assert adapter._fetch_collection_meta() is None
 
 
 def test_private_vikingdb_collection_get_meta_data_raises_in_strict_mode(monkeypatch):

@@ -660,6 +660,18 @@ class PersistentTaskStore(TaskWorkStore):
         user_id: Optional[str],
     ) -> StoreOperationResult:
         def mutate(task: TaskRecord, work_set: _WorkSet) -> StoreOperationResult:
+            from openviking.storage.queuefs.delivery_lease import (
+                DeliveryLeaseLost,
+                delivery_generation,
+                get_delivery_lease,
+            )
+
+            lease = get_delivery_lease()
+            if lease is not None and lease.task_id == task_id:
+                generation = delivery_generation(task_id, lease.work_id)
+                work = work_set.works.get(lease.work_id)
+                if work is None or work.delivery_generation != generation:
+                    raise DeliveryLeaseLost("Task outcome belongs to a stale delivery")
             if task.status not in ACTIVE_TASK_STATUSES:
                 return StoreOperationResult.noop(
                     StoreOperationCode.ALREADY_TERMINAL,
@@ -862,9 +874,21 @@ class PersistentTaskStore(TaskWorkStore):
         """Atomically admit open Work, including redelivery and reconstructed messages."""
 
         def mutate(task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
+            from openviking.storage.queuefs.delivery_lease import (
+                DeliveryLeaseLost,
+                delivery_generation,
+            )
+
+            generation = delivery_generation(task_id, work_id)
+            claimed = work is not None and generation is not None
+            if claimed:
+                if generation <= work.delivery_generation:
+                    raise DeliveryLeaseLost("Work already owned by this or a newer delivery")
+                # 取消和终态投递也需要取得清理归属，但不重新启动业务Work。
+                work.delivery_generation = generation
             if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
                 return _WorkMutationResult(
-                    False, work, _task_state_rejection(task.status.value, "Work cannot be started")
+                    claimed, work, _task_state_rejection(task.status.value, "Work cannot be started")
                 )
             if work is None and queue_name is not None:
                 work = WorkRecord(
@@ -885,12 +909,14 @@ class PersistentTaskStore(TaskWorkStore):
                 )
             if work.state is WorkState.CANCELLED:
                 return _WorkMutationResult(
-                    False, work, StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED)
+                    claimed, work, StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED)
                 )
             if not work.is_open():
                 return _WorkMutationResult(
-                    False, work, StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
+                    claimed, work, StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
                 )
+            if generation is not None and not claimed:
+                work.delivery_generation = generation
             now = time.time()
             work.state = WorkState.RUNNING
             work.started_at = work.started_at or now
@@ -1565,6 +1591,18 @@ class PersistentTaskStore(TaskWorkStore):
                     return StoreOperationResult.rejected(StoreOperationCode.NOT_FOUND)
                 work_set = self._work_sets.setdefault(owner, _WorkSet({}))
                 existing = work_set.works.get(work_id)
+                from openviking.storage.queuefs.delivery_lease import (
+                    DeliveryLeaseLost,
+                    delivery_generation,
+                )
+
+                generation = delivery_generation(task_id, work_id)
+                if (
+                    generation is not None
+                    and existing is not None
+                    and existing.delivery_generation > generation
+                ):
+                    raise DeliveryLeaseLost("Work has been reassigned to another delivery")
                 candidate_task = deepcopy(live_task)
                 previous = deepcopy(live_task)
                 mutation = mutate(

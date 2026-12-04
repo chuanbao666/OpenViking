@@ -64,13 +64,13 @@ def test_queue_worker_closes_loop_scoped_clients_before_closing_its_loop() -> No
     class Queue:
         name = "Test"
 
-        async def size(self):
+        async def dequeue_raw(self):
             cache.get(Client)
             stop_event.set()
-            return 0
+            return None
 
         def has_dequeue_handler(self):
-            return False
+            return True
 
     QueueManager(agfs=object())._queue_worker_loop(Queue(), stop_event)
 

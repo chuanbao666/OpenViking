@@ -53,6 +53,10 @@ class VikingDBCollection(VikingDBItemCollectionMixin, ICollection):
             result = {}
 
         if isinstance(result, dict):
+            metadata = result.get("ResponseMetadata")
+            if isinstance(metadata, dict) and isinstance(metadata.get("Error"), dict):
+                error = metadata["Error"]
+                result = {"code": error.get("Code"), "message": error.get("Message")}
             code = result.get("code")
             message = (
                 result.get("message") or result.get("msg") or result.get("error") or response.text

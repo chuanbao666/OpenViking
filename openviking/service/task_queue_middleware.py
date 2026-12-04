@@ -5,6 +5,7 @@
 import asyncio
 from typing import TYPE_CHECKING
 
+from openviking.observability.log_safety import short_hash
 from openviking.service.task_store import (
     StoreOperationCode,
     StoreOperationResult,
@@ -18,6 +19,7 @@ from openviking.service.task_work_index import (
     prepare_task_payload,
     record_enqueued_work,
 )
+from openviking.storage.queuefs.delivery_lease import get_delivery_lease
 from openviking.storage.queuefs.process_result import ProcessOutcome, ProcessResult
 from openviking.storage.queuefs.queue_middleware import (
     ClearContext,
@@ -28,6 +30,9 @@ from openviking.storage.queuefs.queue_middleware import (
     ProcessNext,
     QueueMiddleware,
 )
+from openviking_cli.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from openviking.service.task_tracker import TaskTracker
@@ -88,7 +93,9 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
         except BaseException as exc:
             if ctx.committed:
                 record_enqueued_work(ctx.queue, metadata.work_id)
-            elif registration is WorkRegistration.CREATED:
+            elif registration is WorkRegistration.CREATED and not ctx.payload.get(
+                "_task_recoverable_publish"
+            ):
                 if isinstance(exc, asyncio.CancelledError):
                     await run_to_completion(
                         lambda: self._tracker.discard_work(
@@ -135,12 +142,18 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
             raise TaskWorkRejected(f"Task {metadata.task_id} work is missing owner metadata")
 
         owner = {"account_id": metadata.account_id, "user_id": metadata.user_id}
+        lease = get_delivery_lease()
+        if lease is not None:
+            lease.task_id, lease.work_id = metadata.task_id, metadata.work_id
         started: StoreOperationResult | None = None
         registering = False
         handler_raised = False
 
         async def start() -> None:
             nonlocal started
+            lease = get_delivery_lease()
+            if lease is not None:
+                await lease.ensure_current()
             started = await self._tracker.start_work(
                 metadata.task_id,
                 metadata.work_id,
@@ -166,6 +179,11 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
                 if started.code is StoreOperationCode.WORK_NOT_OPEN:
                     return ProcessResult.success()
                 raise TaskWorkRejected(started.message or started.code.value)
+            logger.info(
+                "queue work started task_hash=%s work_hash=%s delivery_generation=%s",
+                short_hash(metadata.task_id), short_hash(metadata.work_id),
+                lease.token if lease is not None else 0,
+            )
             enqueued_work: list[tuple[str, str]] = []
             registering = True
             await self._tracker.register_running_task(
@@ -188,6 +206,9 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
                     result = ProcessResult.cancelled()
                 except Exception as exc:
                     handler_raised = True
+                    lease = get_delivery_lease()
+                    if lease is not None:
+                        await lease.ensure_current()
                     await self._tracker.record_work_error(
                         metadata.task_id,
                         metadata.work_id,
@@ -195,12 +216,25 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
                         **owner,
                     )
                     raise
+            lease = get_delivery_lease()
+            if lease is not None:
+                await lease.ensure_current()
             await self._persist_result(metadata, result)
+            logger.info(
+                "queue work settled task_hash=%s work_hash=%s outcome=%s",
+                short_hash(metadata.task_id), short_hash(metadata.work_id), result.outcome.value,
+            )
             return result
         except BaseException:
             # Unhandled handler exceptions keep Work open with its diagnostic error.
             # Release admitted Work only for other unsettled interruptions.
-            if started is not None and started.is_applied and not handler_raised:
+            lease = get_delivery_lease()
+            if (
+                started is not None
+                and started.is_applied
+                and not handler_raised
+                and (lease is None or not lease.lost)
+            ):
                 await run_to_completion(
                     lambda: self._tracker.mark_work_requeued(
                         metadata.task_id, metadata.work_id, delta=0, **owner
