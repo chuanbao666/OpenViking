@@ -95,6 +95,61 @@ class _MemoryVikingFS:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filename", [".meta.json", "messages.jsonl"])
+async def test_session_load_waits_for_live_snapshot_publication(filename):
+    """读者等待根快照发布，不能把写入中的空文件当成合法状态。"""
+    uri = "viking://user/default/sessions/session-1"
+    message = Message(id="message-1", role="user", parts=[TextPart("saved question")])
+    storage = _MemoryVikingFS(
+        {
+            f"{uri}/messages.jsonl": message.to_jsonl(),
+            f"{uri}/.meta.json": json.dumps({"message_count": 1, "commit_count": 0}),
+        }
+    )
+    mutex = asyncio.Lock()
+
+    async def acquire(*args, **kwargs):
+        await mutex.acquire()
+        return {"kind": "session"}
+
+    async def release(lease):
+        if lease.get("kind") == "session":
+            mutex.release()
+
+    storage._async_agfs.pathlock_acquire_exact.side_effect = acquire
+    storage._async_agfs.pathlock_acquire_exact_batch.return_value = {"kind": "files"}
+    storage._async_agfs.pathlock_release.side_effect = release
+    writer = Session(viking_fs=storage, session_id="session-1", session_uri=uri)
+    reader = Session(viking_fs=storage, session_id="session-1", session_uri=uri)
+    writing = asyncio.Event()
+    finish = asyncio.Event()
+    original = storage.files[f"{uri}/{filename}"]
+
+    async def publish():
+        async with writer._state_lock("messages.jsonl", ".meta.json"):
+            storage.files[f"{uri}/{filename}"] = ""
+            writing.set()
+            await finish.wait()
+            storage.files[f"{uri}/{filename}"] = original
+
+    write_task = asyncio.create_task(publish())
+    await writing.wait()
+    read_task = asyncio.create_task(reader.load())
+    try:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not read_task.done(), "reader observed an unpublished snapshot"
+    finally:
+        finish.set()
+        await write_task
+        await asyncio.gather(read_task, return_exceptions=True)
+    assert read_task.exception() is None
+    assert [item.id for item in reader.messages] == [message.id]
+    assert reader.meta.message_count == 1
+    assert reader.meta.pending_tokens == message.estimated_tokens
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "keep_count, keep_turns, archive_count",
     [(10, None, 5), (10, 1, 2), (10, 0, 15), (0, None, 15)],

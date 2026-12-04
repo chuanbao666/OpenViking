@@ -577,9 +577,12 @@ class Session:
     async def load(self) -> None:
         """Load session data once for readers of this instance."""
         if not self._loaded:
-            await self._reload()
-            await self._rebuild_pending_tokens()
-            self._loaded = True
+            # 首次读取与追加/提交共用锁，避免观察到正在改写的根文件。
+            async with self._state_lock("messages.jsonl", ".meta.json"):
+                if not self._loaded:
+                    await self._reload()
+                    await self._rebuild_pending_tokens()
+                    self._loaded = True
 
     async def _reload(self) -> Optional[str]:
         """Restore live state from storage and return the original JSONL for rewriting.
@@ -817,7 +820,7 @@ class Session:
 
     @asynccontextmanager
     async def _state_lock(self, *filenames: str) -> AsyncIterator[Dict[str, Any]]:
-        """Serialize Session mutations, then protect their root-file snapshots.
+        """Serialize Session state access, then protect its root-file snapshots.
 
         A directory Exact lease is a Session mutex, not a lease for its children.
         Acquire child locks with the same owner and keep archive writes independent.
