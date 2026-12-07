@@ -1391,11 +1391,12 @@ transaction. Top-level `service_name` is stored on every Task/Work/Event row and
 isolates multiple OpenViking deployments that share one table set. Within one
 `service_name`, `task_id` is unique; `account_id` and `user_id` scope
 authorization and queries. Fresh deployments should run the init SQL and then
-the change scripts in order; existing TaskStore tables created before
-`service_name` must run
-`openviking/service/sql/changes/0001_task_store_service_name.sql` before
-upgrading. Do not use the FileStore tables and MySQL tables as active writers
-for the same deployment.
+the change scripts in order. Before starting workers that track work delivery
+generations, apply any pending changes, including
+`openviking/service/sql/changes/0002_task_work_delivery_generation.sql`, which
+adds the generation column after `0001_task_store_service_name.sql`. Existing
+Work rows start at generation zero. Do not use the FileStore tables and MySQL
+tables as active writers for the same deployment.
 
 PostgreSQL is also supported with `"provider": "postgres"`. Install
 `openviking[postgres]`, then run

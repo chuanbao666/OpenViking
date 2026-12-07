@@ -1398,8 +1398,10 @@ MySQL 后端需要安装 `openviking[mysql]` extra。Task mutation、Task
 在同一个 `service_name` 分区内唯一；顶层 `service_name` 会写入每条
 Task/Work/Event 记录，用于隔离共用同一套表的多个 OpenViking 部署。
 `account_id` 和 `user_id` 用于鉴权和查询范围。新库需要先执行 init SQL，
-再按顺序执行变更脚本；升级使用旧 TaskStore 表的库前，先执行
-`openviking/service/sql/changes/0001_task_store_service_name.sql`。同一部署
+再按顺序执行变更脚本。启动支持投递代次的 Worker 前，旧库需要执行尚未应用的变更，
+包括在 `0001_task_store_service_name.sql` 之后执行
+`openviking/service/sql/changes/0002_task_work_delivery_generation.sql`；
+存量 Work 的初始代次为 0。同一部署
 不要同时让 FileStore 和 MySQL 表作为写入端。
 
 也可以使用 PostgreSQL：设置 `"provider": "postgres"`，安装
