@@ -251,6 +251,7 @@ class BotCompileService:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._start_lock = asyncio.Lock()
         self._started = False
+        self._closing = False
 
     async def start(self) -> None:
         async with self._start_lock:
@@ -261,11 +262,21 @@ class BotCompileService:
             self._started = True
 
     async def close(self) -> None:
-        """Cancel active work and let task finally blocks release their sandboxes."""
+        """预算内排空；超时保留执行锁，不能提前释放仍在清理的执行者。"""
+        self._closing = True
         tasks = list(self._tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=self.limits.drain_timeout_seconds)
+        for task in pending:
+            if not task.cancelling():
+                task.cancel()
+        deadline = time.monotonic() + self.limits.shutdown_cleanup_seconds
+        # 首次调度前取消的 runner 会生成归属清理任务，纳入相同截止时间。
+        while active := {task for task in self._tasks if not task.done()}:
+            _, pending = await asyncio.wait(active, timeout=max(0.0, deadline - time.monotonic()))
+            if pending:
+                raise RuntimeError("Compile executors did not finish shutdown cleanup")
 
     async def create_task(
         self,
@@ -275,6 +286,8 @@ class BotCompileService:
         task_id: str | None = None,
     ) -> CompileAccepted:
         await self.start()
+        if self._closing:
+            raise CompileFailure("UNAVAILABLE", "Compile executor is draining.", stage="queued")
         if task_id is not None:
             try:
                 existing = await self.store.get(task_id)
@@ -369,18 +382,7 @@ class BotCompileService:
                     status="accepted",
                     to=existing.sanitized_request.to,
                 )
-            runner = asyncio.create_task(
-                self._run_admitted_task(
-                    task_id,
-                    normalized_request,
-                    connection,
-                    principal_scope,
-                ),
-                name=f"compile:{task_id}",
-            )
-            self._tasks.add(runner)
-            runner.add_done_callback(self._tasks.discard)
-            runner.add_done_callback(lambda _: execution.close())
+            self._spawn_runner(task, connection, execution)
             runner_started = True
             return CompileAccepted(
                 session_id=task_id,
@@ -404,7 +406,7 @@ class BotCompileService:
 
     async def _resume_task(self, task: CompileTask, connection: Mapping[str, Any]) -> None:
         """重复投递只接续中断的原任务，不重新规范化或改写冻结输入。"""
-        if not self._can_resume(task):
+        if self._closing or not self._can_resume(task):
             return
         execution = self.store.claim_execution(task.task_id)
         if execution is None:
@@ -439,18 +441,7 @@ class BotCompileService:
             await self.store.update(task.task_id, resume)
             if not resumed:
                 return
-            runner = asyncio.create_task(
-                self._run_admitted_task(
-                    current.task_id,
-                    current.sanitized_request,
-                    dict(connection),
-                    current.principal_scope,
-                ),
-                name=f"compile:{current.task_id}",
-            )
-            self._tasks.add(runner)
-            runner.add_done_callback(self._tasks.discard)
-            runner.add_done_callback(lambda _: execution.close())
+            self._spawn_runner(current, dict(connection), execution)
             started = True
             logger.info("Compile task resumed task_id={}", current.task_id)
         finally:
@@ -458,6 +449,40 @@ class BotCompileService:
                 execution.close()
                 if admitted:
                     await self._release_admission(task.principal_scope)
+
+    def _spawn_runner(self, task: CompileTask, connection: dict[str, Any], execution) -> None:
+        if self._closing:
+            raise CompileFailure("UNAVAILABLE", "Compile executor is draining.", stage="queued")
+        entered = False
+
+        async def run():
+            nonlocal entered
+            entered = True
+            await self._run_admitted_task(
+                task.task_id, task.sanitized_request, connection, task.principal_scope
+            )
+
+        async def cleanup_unstarted():
+            try:
+                await self._finish_cancellation(task.task_id)
+            finally:
+                try:
+                    await self._release_admission(task.principal_scope)
+                finally:
+                    execution.close()
+
+        def release_owner(_):
+            if entered:
+                execution.close()
+            else:
+                cleanup = asyncio.create_task(cleanup_unstarted())
+                self._tasks.add(cleanup)
+                cleanup.add_done_callback(self._tasks.discard)
+
+        runner = asyncio.create_task(run(), name=f"compile:{task.task_id}")
+        self._tasks.add(runner)
+        runner.add_done_callback(self._tasks.discard)
+        runner.add_done_callback(release_owner)
 
     async def get_task(
         self, task_id: str, *, principal_scope: str, include_recovery_proof: bool = False
@@ -521,6 +546,8 @@ class BotCompileService:
 
     async def _admit(self, principal_scope: str) -> None:
         async with self._admission_guard:
+            if self._closing:
+                raise CompileFailure("UNAVAILABLE", "Compile executor is draining.", stage="queued")
             principal_tasks = self._admitted_by_principal.get(principal_scope, 0)
             if (
                 self._admitted_tasks >= self.limits.accepted_tasks

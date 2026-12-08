@@ -268,3 +268,95 @@ async def test_cancellation_without_execution_owner_finishes_and_cannot_resume(
     ] == "cancelled"
     await service._resume_task(await service.store.get("cmp_ha"), {})
     assert not service._tasks
+
+
+@pytest.mark.parametrize("finish", [False, True])
+async def test_shutdown_drains_or_interrupts_original_task_with_bounded_cleanup(tmp_path, finish):
+    service = service_for_test(tmp_path)
+    service.limits = service.limits.model_copy(
+        update={"drain_timeout_seconds": 0.05, "shutdown_cleanup_seconds": 0.1}
+    )
+    await service.store.create(compile_task())
+    started, release = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def run(*args):
+        started.set()
+        try:
+            await release.wait()
+            events.append("finished")
+        finally:
+            events.append("cleaned")
+
+    service._run_task = run
+    await service._resume_task(await service.store.get("cmp_ha"), {})
+    await started.wait()
+    closing = asyncio.create_task(service.close())
+    if finish:
+        release.set()
+    await asyncio.wait_for(closing, 1)
+    assert events == (["finished", "cleaned"] if finish else ["cleaned"])
+    assert service._admitted_tasks == 0 and not service._tasks
+    owner = service.store.claim_execution("cmp_ha")
+    assert owner is not None
+    owner.close()
+    task = await service.store.get("cmp_ha")
+    assert task.sanitized_request.instruction == "Frozen input"
+    with pytest.raises(CompileFailure) as error:
+        await service.create_task(
+            CompileRequest(
+                **{
+                    "from": ["viking://resources/input"],
+                    "to": "viking://resources/output",
+                    "skill": "viking://agent/skills/wiki",
+                }
+            ),
+            principal_scope="principal",
+        )
+    assert error.value.code == "UNAVAILABLE"
+
+
+async def test_shutdown_failure_retains_owner_until_inflight_cleanup_exits(tmp_path):
+    service = service_for_test(tmp_path)
+    service.limits = service.limits.model_copy(
+        update={"drain_timeout_seconds": 0, "shutdown_cleanup_seconds": 0.03}
+    )
+    await service.store.create(compile_task())
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    service._run_task = run
+    await service._resume_task(await service.store.get("cmp_ha"), {})
+    await started.wait()
+    try:
+        with pytest.raises(RuntimeError, match="shutdown cleanup"):
+            await asyncio.wait_for(service.close(), 1)
+        assert cleaning.is_set()
+        assert service.store.claim_execution("cmp_ha") is None
+        assert service._admitted_tasks == 1
+    finally:
+        release.set()
+        await asyncio.gather(*service._tasks, return_exceptions=True)
+    assert service._admitted_tasks == 0
+    await service.close()
+
+
+async def test_cancel_before_first_turn_releases_admission_and_execution_owner(tmp_path):
+    service = service_for_test(tmp_path)
+    await service.store.create(compile_task())
+    await service._resume_task(await service.store.get("cmp_ha"), {})
+    runner = next(iter(service._tasks))
+    runner.cancel()
+    await asyncio.gather(runner, return_exceptions=True)
+    await service.close()
+    assert service._admitted_tasks == 0 and not service._tasks
+    owner = service.store.claim_execution("cmp_ha")
+    assert owner is not None
+    owner.close()

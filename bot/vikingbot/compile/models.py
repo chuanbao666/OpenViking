@@ -51,6 +51,8 @@ class CompileLimits(BaseModel):
     cleanup_grace_seconds: float = 40
     terminal_task_retention_seconds: float = 24 * 60 * 60
     terminal_task_records: int = 1000
+    drain_timeout_seconds: float = Field(default=25, ge=0)
+    shutdown_cleanup_seconds: float = Field(default=5, ge=0)
 
 
 class CompileRequest(BaseModel):
