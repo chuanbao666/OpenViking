@@ -299,6 +299,7 @@ class BotCompileService:
                 )
         await self._admit(principal_scope)
         runner_started = False
+        execution = None
         try:
             connection = (
                 request.openviking_connection.model_dump(exclude_none=True)
@@ -319,6 +320,22 @@ class BotCompileService:
                 )
             normalized_request = await self._normalize_request(request, connection=connection)
             task_id = task_id or "cmp_" + uuid.uuid4().hex
+            execution = self.store.claim_execution(task_id)
+            if execution is None:
+                existing = await self.store.get(task_id)
+                if existing is None:
+                    raise CompileFailure(
+                        "RESOURCE_EXHAUSTED", "Compile task is being created.", stage="queued"
+                    )
+                if existing.principal_scope != principal_scope:
+                    raise CompileFailure(
+                        "PERMISSION_DENIED",
+                        "Compile session belongs to another principal.",
+                        stage="queued",
+                    )
+                return CompileAccepted(
+                    session_id=task_id, task_id=task_id, to=existing.sanitized_request.to
+                )
             now = utc_now()
             task = CompileTask(
                 task_id=task_id,
@@ -357,6 +374,7 @@ class BotCompileService:
             )
             self._tasks.add(runner)
             runner.add_done_callback(self._tasks.discard)
+            runner.add_done_callback(lambda _: execution.close())
             runner_started = True
             return CompileAccepted(
                 session_id=task_id,
@@ -365,6 +383,8 @@ class BotCompileService:
             )
         finally:
             if not runner_started:
+                if execution is not None:
+                    execution.close()
                 await self._release_admission(principal_scope)
 
     async def get_task(
