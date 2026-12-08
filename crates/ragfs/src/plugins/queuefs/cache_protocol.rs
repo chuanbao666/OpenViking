@@ -6,6 +6,7 @@ pub(super) const HEARTBEAT_TTL_SECS: u64 = 30;
 pub(super) const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 pub(super) const RECOVERY_INTERVAL_SECS: u64 = 10;
 pub(super) const RECOVERY_LEADER_TTL_SECS: u64 = 30;
+pub(super) const DELIVERY_LEASE_SECS: u64 = 30;
 
 // Every queue script receives the same keys (see QueueKeys::script_keys).
 // Dynamic group/node keys retain the queue's hash tag. Hex-encoded group keys
@@ -17,7 +18,20 @@ macro_rules! queue_script {
 local meta, pending, processing = KEYS[1], KEYS[2], KEYS[3]
 local message_group, active, owner, inflight = KEYS[4], KEYS[5], KEYS[6], KEYS[7]
 local delivery_owner, ready_free, names = KEYS[8], KEYS[9], KEYS[10]
+local leases = KEYS[11]
 local prefix = string.sub(meta, 1, -6)
+local function now_secs()
+    local t = redis.call('TIME')
+    return tonumber(t[1]) + tonumber(t[2]) / 1000000
+end
+local function owns_delivery(id, instance, token)
+    local raw = redis.call('HGET', leases, id)
+    if not raw or not token or token == '' then return false end
+    local lease = cjson.decode(raw)
+    return lease.token == token and lease.expires_at > now_secs()
+        and redis.call('HGET', delivery_owner, id) == instance
+        and redis.call('ZSCORE', processing, id) ~= false
+end
 local function pending_count() return redis.call('ZCARD', pending) end
 local function pending_ids() return redis.call('ZRANGE', pending, 0, -1) end
 local function group_list(group, p)
@@ -66,7 +80,8 @@ local function clear_queue(p)
     end
     redis.call('DEL', p .. ':pending', p .. ':processing', p .. ':message_group',
         p .. ':group_active', p .. ':group_owner', p .. ':group_inflight',
-        p .. ':delivery_owner', p .. ':ready_free', p .. ':plain_pending')
+        p .. ':delivery_owner', p .. ':ready_free', p .. ':plain_pending',
+        p .. ':delivery_lease')
     redis.call('HDEL', p .. ':meta', 'pending_sequence', 'schedule_turn')
     return #ids + #deliveries
 end
@@ -160,7 +175,10 @@ else
 end
 redis.call('ZADD', processing, ARGV[3], id)
 redis.call('HSET', delivery_owner, id, ARGV[2])
-return {id, payload}
+redis.call('HSET', leases, id, cjson.encode({
+    token = ARGV[4], expires_at = now_secs() + tonumber(ARGV[5])
+}))
+return {id, payload, ARGV[4]}
 "#
 );
 
@@ -216,8 +234,10 @@ return result
 
 pub(super) const ACK_SCRIPT: &str = queue_script!(
     r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return -1 end
 if redis.call('ZREM', processing, ARGV[1]) == 0 then return 0 end
 redis.call('HDEL', delivery_owner, ARGV[1])
+redis.call('HDEL', leases, ARGV[1])
 local group = redis.call('HGET', message_group, ARGV[1])
 if group then
     redis.call('HDEL', message_group, ARGV[1])
@@ -247,8 +267,10 @@ return clear_queue(prefix)
 
 pub(super) const RETRY_SCRIPT: &str = queue_script!(
     r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return -1 end
 if redis.call('ZREM', processing, ARGV[1]) == 0 then return 0 end
 redis.call('HDEL', delivery_owner, ARGV[1])
+redis.call('HDEL', leases, ARGV[1])
 local group = redis.call('HGET', message_group, ARGV[1])
 -- A serial delivery keeps its active ID and goes ahead of its followers.
 -- Node affinity is released only when the final inflight delivery returns.
@@ -275,10 +297,21 @@ for _, id in ipairs(redis.call('ZRANGE', processing, 0, -1)) do
     if alive[instance] == nil then
         alive[instance] = redis.call('EXISTS', ARGV[1] .. instance .. ':alive')
     end
-    if alive[instance] == 0 then
+    local raw = redis.call('HGET', leases, id)
+    local expired = raw and cjson.decode(raw).expires_at <= now_secs()
+    -- Legacy deliveries retain heartbeat recovery; never mint them a receipt.
+    if alive[instance] == 0 or expired then
         local group = redis.call('HGET', message_group, id)
         redis.call('ZREM', processing, id)
         redis.call('HDEL', delivery_owner, id)
+        redis.call('HDEL', leases, id)
+        if group and string.sub(group, 1, 2) ~= 's:' then
+            if redis.call('HINCRBY', inflight, group, -1) == 0 then
+                redis.call('SREM', node_ready(instance), group)
+                redis.call('HDEL', owner, group)
+                redis.call('HDEL', inflight, group)
+            end
+        end
         push_pending(id, group, true)
         recovered = recovered + 1
     end
@@ -299,6 +332,16 @@ for i = 1, #owners, 2 do
     end
 end
 return recovered
+"#
+);
+
+pub(super) const RENEW_SCRIPT: &str = queue_script!(
+    r#"
+if not owns_delivery(ARGV[1], ARGV[2], ARGV[3]) then return -1 end
+redis.call('HSET', leases, ARGV[1], cjson.encode({
+    token = ARGV[3], expires_at = now_secs() + tonumber(ARGV[4])
+}))
+return 1
 "#
 );
 
@@ -331,6 +374,7 @@ pub(super) struct QueueKeys {
     pub(super) group_inflight: String,
     pub(super) delivery_owner: String,
     pub(super) ready_free: String,
+    pub(super) delivery_lease: String,
 }
 
 impl QueueKeys {
@@ -347,6 +391,7 @@ impl QueueKeys {
             group_inflight: format!("{prefix}:group_inflight"),
             delivery_owner: format!("{prefix}:delivery_owner"),
             ready_free: format!("{prefix}:ready_free"),
+            delivery_lease: format!("{prefix}:delivery_lease"),
         }
     }
 
@@ -362,6 +407,7 @@ impl QueueKeys {
             self.delivery_owner,
             self.ready_free,
             queue_names_key(key_prefix),
+            self.delivery_lease,
         ]
     }
 }

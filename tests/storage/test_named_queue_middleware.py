@@ -438,7 +438,8 @@ async def test_queue_account_counts_survive_retry_and_ack_failures(account_manag
     success = await queue.process_dequeued(redelivery)
     with monkeypatch.context() as patch:
         patch.setattr(queue._async_agfs, "write", fail_settlement)
-        await queue.settle_dequeued(redelivery, success)
+        with pytest.raises(OSError, match="settlement failed"):
+            await queue.settle_dequeued(redelivery, success)
     status = (await manager.check_status(account_id="A"))["Jobs"]
     assert status.is_complete
     assert (status.processed, status.error_count) == (2, 0)

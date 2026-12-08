@@ -257,20 +257,32 @@ class NamedQueue:
                 short_hash(str(msg_id)),
                 type(e).__name__,
             )
+            raise
 
     async def _ack(self, ctx: AckContext) -> None:
-        await self._async_agfs.write(f"{self.path}/ack", ctx.message_id.encode("utf-8"))
+        await self._async_agfs.write(
+            f"{self.path}/ack", self._delivery_receipt(ctx.message_id, ctx.message)
+        )
         ctx.committed = True
 
-    async def retry(self, msg_id: str) -> None:
+    @staticmethod
+    def _delivery_receipt(msg_id: str, message: Optional[Dict[str, Any]]) -> bytes:
+        token = message.get("delivery_token") if message else None
+        if token is None:
+            return msg_id.encode("utf-8")
+        return json.dumps({"id": msg_id, "delivery_token": token}).encode("utf-8")
+
+    async def retry(self, msg_id: str, message: Optional[Dict[str, Any]] = None) -> None:
         """Return the original delivery to pending after its Work is persisted."""
         if msg_id:
-            await self._async_agfs.write(f"{self.path}/retry", msg_id.encode("utf-8"))
+            await self._async_agfs.write(
+                f"{self.path}/retry", self._delivery_receipt(msg_id, message)
+            )
 
     async def settle_dequeued(self, message: Dict[str, Any], result: ProcessResult) -> None:
         msg_id = message.get("id", "")
         if result.outcome is ProcessOutcome.RETRY:
-            await self.retry(msg_id)
+            await self.retry(msg_id, message)
         else:
             await self.ack(msg_id, message)
 
@@ -346,8 +358,24 @@ class NamedQueue:
             return self._validate_result(await handler.on_cancelled(ctx.message))
 
         ctx = ProcessContext(self.name, data, cancel=cancel)
+
+        async def run() -> ProcessResult:
+            return self._validate_result(await self._run_middleware("process", ctx, process))
+
         try:
-            result = self._validate_result(await self._run_middleware("process", ctx, process))
+            if data.get("delivery_token") is None:
+                result = await run()
+            else:
+                from .delivery_lease import DeliveryLease, run_with_delivery_lease
+
+                async def renew() -> None:
+                    await self._async_agfs.write(
+                        f"{self.path}/renew", self._delivery_receipt(data["id"], data)
+                    )
+
+                result = await run_with_delivery_lease(
+                    DeliveryLease(str(data["delivery_token"]), renew), run
+                )
         except asyncio.CancelledError:
             self._publish_duration(data, process_started, "exception")
             raise
