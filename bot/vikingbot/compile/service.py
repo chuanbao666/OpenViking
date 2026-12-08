@@ -472,18 +472,19 @@ class BotCompileService:
 
     async def cancel_task(self, task_id: str, *, principal_scope: str) -> dict[str, Any] | None:
         """Request cooperative cancellation of one principal-owned Compile task."""
-        await self.start()
         try:
             task = await self.store.get(task_id)
         except ValueError:
             return None
         if task is None or task.principal_scope != principal_scope:
             return None
-        if task.status in TERMINAL_STATUSES:
+        if task.status in TERMINAL_STATUSES and not self._can_resume(task):
             return task.public_dict()
 
         def request_cancellation(current: CompileTask) -> None:
-            if current.principal_scope != principal_scope or current.status in TERMINAL_STATUSES:
+            if current.principal_scope != principal_scope or (
+                current.status in TERMINAL_STATUSES and not self._can_resume(current)
+            ):
                 return
             current.status = "cancelling"
 
@@ -493,16 +494,13 @@ class BotCompileService:
         if task.status in TERMINAL_STATUSES:
             return task.public_dict()
 
-        runner = next(
-            (
-                candidate
-                for candidate in self._tasks
-                if candidate.get_name() == f"compile:{task_id}"
-            ),
-            None,
-        )
-        if runner is None or not runner.cancel():
-            await self._finish_cancellation(task_id)
+        # 实际执行者统一观察取消意图，避免本机与远端重复 cancel 打断清理。
+        owner = self.store.claim_execution(task_id)
+        if owner is not None:
+            try:
+                await self._finish_cancellation(task_id)
+            finally:
+                owner.close()
         latest = await self.store.get(task_id)
         return latest.public_dict() if latest is not None else None
 
@@ -560,18 +558,44 @@ class BotCompileService:
         connection: dict[str, Any],
         principal_scope: str,
     ) -> None:
+        monitor = None
         try:
+            current = await self.store.get(task_id)
+            if (
+                current is None
+                or current.status in TERMINAL_STATUSES
+                or current.status == "cancelling"
+            ):
+                return
+            monitor = asyncio.create_task(self._watch_cancellation(task_id, asyncio.current_task()))
             await self._run_task(task_id, request, connection)
         except asyncio.CancelledError:
             task = await self.store.get(task_id)
             if task is None or task.status != "cancelling":
                 raise
         finally:
+            if monitor is not None:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
             try:
                 await self._finish_cancellation(task_id)
             finally:
                 await self._release_admission(principal_scope)
                 await self._prune_terminal_tasks()
+
+    async def _watch_cancellation(self, task_id, runner) -> None:
+        """由持有执行锁的副本停止业务；无法确认共享状态时也停止新副作用。"""
+        while True:
+            try:
+                task = await self.store.get(task_id)
+            except Exception as exc:
+                logger.error("Compile owner state unavailable error_type={}", type(exc).__name__)
+                runner.cancel()
+                return
+            if task is None or task.status == "cancelling":
+                runner.cancel()
+                return
+            await asyncio.sleep(0.5)
 
     async def _finish_cancellation(self, task_id: str) -> None:
         def finish(task: CompileTask) -> None:

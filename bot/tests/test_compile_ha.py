@@ -207,3 +207,64 @@ async def test_resume_requires_principal_and_authenticated_connection(tmp_path):
         await service.create_task(request, principal_scope="principal", task_id=task.task_id)
     assert error.value.code == "UNAUTHENTICATED"
     assert service._admitted_tasks == 0 and not service._tasks
+
+
+async def test_non_owner_cancel_waits_for_actual_executor_and_cleanup(tmp_path):
+    owner, other = service_for_test(tmp_path), service_for_test(tmp_path)
+    await owner.store.create(compile_task())
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run(*args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    owner._run_task = run
+    await owner._resume_task(await owner.store.get("cmp_ha"), {})
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        response = await other.cancel_task("cmp_ha", principal_scope="principal")
+        assert response["status"] == "cancelling"
+        await asyncio.wait_for(cleaning.wait(), 2)
+        assert (await other.get_task("cmp_ha", principal_scope="principal"))[
+            "status"
+        ] == "cancelling"
+        assert other.store.claim_execution("cmp_ha") is None
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*owner._tasks), 2)
+        assert (await other.get_task("cmp_ha", principal_scope="principal"))[
+            "status"
+        ] == "cancelled"
+        assert owner._admitted_tasks == 0
+    finally:
+        release.set()
+        await owner.close()
+
+
+async def test_cancelled_before_runner_first_turn_never_executes_business(tmp_path):
+    service = service_for_test(tmp_path)
+    await service.store.create(compile_task())
+    service._run_task = AsyncMock(side_effect=AssertionError("cancelled task must not execute"))
+    await service._resume_task(await service.store.get("cmp_ha"), {})
+    await service.cancel_task("cmp_ha", principal_scope="principal")
+    await asyncio.gather(*service._tasks)
+    service._run_task.assert_not_awaited()
+    assert (await service.store.get("cmp_ha")).status == "cancelled"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_cancellation_without_execution_owner_finishes_and_cannot_resume(
+    tmp_path, interrupted
+):
+    service = service_for_test(tmp_path)
+    await service.store.create(compile_task())
+    if interrupted:
+        await service.start()
+    assert (await service.cancel_task("cmp_ha", principal_scope="principal"))[
+        "status"
+    ] == "cancelled"
+    await service._resume_task(await service.store.get("cmp_ha"), {})
+    assert not service._tasks
