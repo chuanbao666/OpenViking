@@ -32,3 +32,8 @@ queue_workers.drain_timeout_seconds 默认 30 秒，全部队列共用一个排�
 停止后不再领取新消息，执行中任务继续续租；截止后取消并等待 handler 清理。
 线程清理另共用十秒上限。超时仍有执行者时关闭操作报错，并保留队列和存储，
 不能在未知写入仍在进行时宣称安全退出。单并发与多并发使用相同流程。
+
+server.timeout_graceful_shutdown 默认 30 秒，传入单进程及多进程 uvicorn。
+该预算用于 HTTP 在途请求，之后 lifespan 才排空 Worker；两者不是同一个计时器。
+Pod 的 terminationGracePeriodSeconds 需覆盖摘流、HTTP、Worker 排空与存储关闭，
+部署侧不能仅按 HTTP 的 30 秒设置。此分支不修改 Chart。

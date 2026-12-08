@@ -504,6 +504,11 @@ class ServerConfig(BaseModel):
     # connections the client still believes are reusable, causing sporadic
     # connection-reset / EOF errors.
     timeout_keep_alive: int = 5
+    timeout_graceful_shutdown: int = Field(
+        default=30,
+        ge=0,
+        description="Time to finish active HTTP requests before lifespan shutdown",
+    )
     auth_mode: Optional[str] = None  # If None, auto-detect based on root_api_key
     root_api_key: Optional[str] = None
     # OIDC/LDAP authentication configuration
