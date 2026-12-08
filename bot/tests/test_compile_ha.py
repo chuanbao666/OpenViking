@@ -3,8 +3,19 @@
 import asyncio
 import multiprocessing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from vikingbot.compile.models import CompileTask, SanitizedCompileRequest, utc_now
+import pytest
+from vikingbot.compile.models import (
+    CompileErrorInfo,
+    CompileFailure,
+    CompileRequest,
+    CompileTask,
+    SanitizedCompileRequest,
+    utc_now,
+)
+from vikingbot.compile.service import BotCompileService
 from vikingbot.compile.store import CompileTaskStore
 
 
@@ -117,3 +128,82 @@ async def test_independent_stores_create_same_id_once(tmp_path):
     )
     assert results.count(None) == 1
     assert sum(isinstance(result, FileExistsError) for result in results) == 1
+
+
+def service_for_test(tmp_path, mode="dev"):
+    from vikingbot.config.schema import Config
+
+    config = Config(storage_workspace=str(tmp_path))
+    service = BotCompileService(agent_loop=SimpleNamespace(config=config))
+    service._openviking_auth_mode = lambda: mode
+    return service
+
+
+@pytest.mark.parametrize(
+    "original_status", ["running", "interrupted", "failed", "cancelled", "completed"]
+)
+async def test_duplicate_submission_resumes_only_interruption_with_frozen_input(
+    tmp_path, original_status
+):
+    service = service_for_test(tmp_path)
+    task = compile_task(status="failed" if original_status == "interrupted" else original_status)
+    if original_status in {"interrupted", "failed"}:
+        task.error = CompileErrorInfo(
+            code="BOT_RESTARTED" if original_status == "interrupted" else "BUSINESS_FAILURE",
+            message="test",
+        )
+    await service.store.create(task)
+    service._normalize_request = AsyncMock(side_effect=AssertionError("must use frozen request"))
+    executed = []
+
+    async def run(task_id, request, connection):
+        executed.append((task_id, request.instruction, connection))
+
+    service._run_task = run
+    changed = CompileRequest(
+        **{
+            "from": ["viking://resources/changed"],
+            "to": "viking://resources/changed",
+            "skill": "viking://agent/skills/changed",
+            "instruction": "Different input",
+        }
+    )
+    accepted = await service.create_task(changed, principal_scope="principal", task_id=task.task_id)
+    await asyncio.gather(*service._tasks)
+    assert accepted.task_id == task.task_id
+    assert executed == (
+        [("cmp_ha", "Frozen input", {})] if original_status in {"running", "interrupted"} else []
+    )
+    assert (await service.store.get(task.task_id)).sanitized_request == task.sanitized_request
+    assert service._admitted_tasks == 0
+
+
+async def test_status_lookup_is_read_only_and_does_not_recover(tmp_path):
+    service = service_for_test(tmp_path)
+    await service.store.create(compile_task())
+    before = service.store._path("cmp_ha").read_bytes()
+    service.start = AsyncMock(side_effect=AssertionError("read must not start recovery"))
+    assert (await service.get_task("cmp_ha", principal_scope="principal"))["status"] == "running"
+    assert await service.get_task("cmp_ha", principal_scope="stranger") is None
+    assert service.store._path("cmp_ha").read_bytes() == before
+    assert not service._tasks
+
+
+async def test_resume_requires_principal_and_authenticated_connection(tmp_path):
+    service = service_for_test(tmp_path, mode="api_key")
+    task = compile_task()
+    await service.store.create(task)
+    request = CompileRequest(
+        **{
+            "from": task.sanitized_request.from_,
+            "to": task.sanitized_request.to,
+            "skill": task.sanitized_request.skill,
+        }
+    )
+    with pytest.raises(CompileFailure) as error:
+        await service.create_task(request, principal_scope="stranger", task_id=task.task_id)
+    assert error.value.code == "PERMISSION_DENIED"
+    with pytest.raises(CompileFailure) as error:
+        await service.create_task(request, principal_scope="principal", task_id=task.task_id)
+    assert error.value.code == "UNAUTHENTICATED"
+    assert service._admitted_tasks == 0 and not service._tasks

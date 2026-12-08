@@ -291,6 +291,12 @@ class BotCompileService:
                         "Compile session belongs to another principal.",
                         stage="queued",
                     )
+                connection = (
+                    request.openviking_connection.model_dump(exclude_none=True)
+                    if request.openviking_connection is not None
+                    else {}
+                )
+                await self._resume_task(existing, connection)
                 return CompileAccepted(
                     session_id=existing.task_id,
                     task_id=existing.task_id,
@@ -387,10 +393,75 @@ class BotCompileService:
                     execution.close()
                 await self._release_admission(principal_scope)
 
+    @staticmethod
+    def _can_resume(task: CompileTask) -> bool:
+        return task.status != "cancelling" and (
+            task.status not in TERMINAL_STATUSES
+            or task.status == "failed"
+            and task.error is not None
+            and task.error.code == "BOT_RESTARTED"
+        )
+
+    async def _resume_task(self, task: CompileTask, connection: Mapping[str, Any]) -> None:
+        """重复投递只接续中断的原任务，不重新规范化或改写冻结输入。"""
+        if not self._can_resume(task):
+            return
+        execution = self.store.claim_execution(task.task_id)
+        if execution is None:
+            return
+        admitted = started = False
+        try:
+            current = await self.store.get(task.task_id)
+            if current is None or not self._can_resume(current):
+                return
+            if current.principal_scope != task.principal_scope:
+                raise CompileFailure(
+                    "PERMISSION_DENIED", "Compile principal changed.", stage="queued"
+                )
+            if self._openviking_auth_mode() != "dev" and not (
+                connection and str(connection.get("account_id") or "").strip()
+            ):
+                raise CompileFailure(
+                    "UNAUTHENTICATED", "Compile recovery requires authentication.", stage="queued"
+                )
+            await self._admit(current.principal_scope)
+            admitted = True
+            resumed = False
+
+            def resume(record):
+                nonlocal resumed
+                if not self._can_resume(record):
+                    return
+                record.status, record.stage, record.error = "accepted", "queued", None
+                record.meta["restarts"] = record.meta.get("restarts", 0) + 1
+                resumed = True
+
+            await self.store.update(task.task_id, resume)
+            if not resumed:
+                return
+            runner = asyncio.create_task(
+                self._run_admitted_task(
+                    current.task_id,
+                    current.sanitized_request,
+                    dict(connection),
+                    current.principal_scope,
+                ),
+                name=f"compile:{current.task_id}",
+            )
+            self._tasks.add(runner)
+            runner.add_done_callback(self._tasks.discard)
+            runner.add_done_callback(lambda _: execution.close())
+            started = True
+            logger.info("Compile task resumed task_id={}", current.task_id)
+        finally:
+            if not started:
+                execution.close()
+                if admitted:
+                    await self._release_admission(task.principal_scope)
+
     async def get_task(
         self, task_id: str, *, principal_scope: str, include_recovery_proof: bool = False
     ) -> dict[str, Any] | None:
-        await self.start()
         try:
             task = await self.store.get(task_id)
         except ValueError:
