@@ -43,6 +43,27 @@ def get_delivery_lease() -> DeliveryLease | None:
     return _current_delivery.get()
 
 
+def delivery_generation(task_id: str, work_id: str) -> int | None:
+    """SQL assigns the generation; the independent Redis token is never parsed."""
+    lease = get_delivery_lease()
+    if lease is None or (lease.task_id, lease.work_id) != (task_id, work_id):
+        return None
+    if lease.lost or lease.generation is None:
+        raise DeliveryLeaseLost("Work delivery has no current claim")
+    return lease.generation
+
+
+def check_delivery_generation(work, task_id: str, work_id: str) -> None:
+    generation = delivery_generation(task_id, work_id)
+    if work is None:
+        if generation is not None:
+            raise DeliveryLeaseLost("Work delivery has no owning record")
+        return
+    current = work.delivery_generation
+    if (generation is not None and current != generation) or (generation is None and current != 0):
+        raise DeliveryLeaseLost("Work has been reassigned or requires an owned delivery")
+
+
 async def run_with_delivery_lease(
     lease: DeliveryLease, handler: Callable[[], Awaitable[T]], interval: float = 10.0
 ) -> T:

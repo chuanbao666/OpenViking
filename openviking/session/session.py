@@ -87,6 +87,7 @@ from openviking.session.working_memory import (
     WM_UPDATE_TOOL,
 )
 from openviking.storage.abstract_overview import render_abstract_overview
+from openviking.storage.queuefs.delivery_lease import DeliveryLeaseLost
 from openviking.telemetry import get_current_telemetry, tracer
 from openviking.utils.model_retry import is_retryable_api_error, retry_async
 from openviking.utils.time_utils import get_current_timestamp
@@ -3150,6 +3151,9 @@ class Session:
                     stage="cancelled",
                     error="session commit cancelled",
                 )
+            raise
+        except DeliveryLeaseLost:
+            # 旧执行者不能写失败归档或覆盖接管者的 Task 结果。
             raise
         except Exception as e:
             telemetry.set_error("session.commit.phase2", type(e).__name__, str(e))

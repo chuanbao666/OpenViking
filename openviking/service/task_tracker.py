@@ -1158,9 +1158,27 @@ class TaskTracker:
         user_id: str,
         queue_name: Optional[str] = None,
     ) -> StoreOperationResult:
-        return await self._store.start_work(
-            task_id, work_id, account_id=account_id, user_id=user_id, queue_name=queue_name
-        )
+        from openviking.storage.queuefs.delivery_lease import DeliveryLeaseLost, get_delivery_lease
+
+        lease = get_delivery_lease()
+        owner = {"account_id": account_id, "user_id": user_id}
+        if lease is None or (lease.task_id, lease.work_id) != (task_id, work_id):
+            return await self._store.start_work(task_id, work_id, queue_name=queue_name, **owner)
+        if lease.generation is not None:
+            raise DeliveryLeaseLost("This delivery already claimed Work")
+        for _ in range(3):
+            work = await self._store.get_work(task_id, work_id, **owner)
+            await lease.ensure_current()
+            result = await self._store.start_work(
+                task_id, work_id, queue_name=queue_name,
+                expected_generation=work.delivery_generation if work is not None else 0, **owner,
+            )
+            if result.code is StoreOperationCode.DELIVERY_CONFLICT:
+                continue
+            # Publish ownership only after the transaction returned successfully.
+            lease.generation = result.delivery_generation
+            return result
+        raise DeliveryLeaseLost("Work claim conflicted repeatedly")
 
     async def mark_work_done(
         self,

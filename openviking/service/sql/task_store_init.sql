@@ -42,6 +42,7 @@ CREATE TABLE `ov_tasks_works` (
     queue_name VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
     state VARCHAR(16) COLLATE ascii_bin NOT NULL,
     requeue_count INT NOT NULL DEFAULT 0,
+    delivery_generation BIGINT NOT NULL DEFAULT 0,
     error TEXT NULL,
     errors JSON NULL,
     context_count INT NOT NULL DEFAULT 0,

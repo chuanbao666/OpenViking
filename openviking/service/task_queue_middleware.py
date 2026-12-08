@@ -18,6 +18,7 @@ from openviking.service.task_work_index import (
     prepare_task_payload,
     record_enqueued_work,
 )
+from openviking.storage.queuefs.delivery_lease import get_delivery_lease
 from openviking.storage.queuefs.process_result import ProcessOutcome, ProcessResult
 from openviking.storage.queuefs.queue_middleware import (
     ClearContext,
@@ -135,6 +136,9 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
             raise TaskWorkRejected(f"Task {metadata.task_id} work is missing owner metadata")
 
         owner = {"account_id": metadata.account_id, "user_id": metadata.user_id}
+        lease = get_delivery_lease()
+        if lease is not None:
+            lease.task_id, lease.work_id = metadata.task_id, metadata.work_id
         started: StoreOperationResult | None = None
         registering = False
         handler_raised = False
@@ -152,6 +156,8 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
             # Keep the admission result even if cancellation arrives during its commit.
             await run_to_completion(start)
             assert started is not None
+            if lease is not None:
+                await lease.ensure_current()
             if not started.is_applied:
                 if started.code in (
                     StoreOperationCode.ALREADY_CANCELLED,
@@ -188,6 +194,8 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
                     result = ProcessResult.cancelled()
                 except Exception as exc:
                     handler_raised = True
+                    if lease is not None:
+                        await lease.ensure_current()
                     await self._tracker.record_work_error(
                         metadata.task_id,
                         metadata.work_id,
@@ -195,12 +203,17 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
                         **owner,
                     )
                     raise
+            if lease is not None:
+                await lease.ensure_current()
             await self._persist_result(metadata, result)
             return result
         except BaseException:
             # Unhandled handler exceptions keep Work open with its diagnostic error.
             # Release admitted Work only for other unsettled interruptions.
-            if started is not None and started.is_applied and not handler_raised:
+            if (
+                started is not None and started.is_applied and not handler_raised
+                and (lease is None or not lease.lost)
+            ):
                 await run_to_completion(
                     lambda: self._tracker.mark_work_requeued(
                         metadata.task_id, metadata.work_id, delta=0, **owner

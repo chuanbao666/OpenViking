@@ -313,6 +313,7 @@ class WorkRecord:
     updated_at: float = field(default_factory=time.time)
     account_id: Optional[str] = None
     user_id: Optional[str] = None
+    delivery_generation: int = 0
 
     def is_open(self) -> bool:
         return self.state not in TERMINAL_WORK_STATES

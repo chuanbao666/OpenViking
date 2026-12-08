@@ -22,7 +22,7 @@ class SQLiteTaskWorkStore(SQLTaskWorkStore):
     provider_name = "SQLite"
     dependency_extra = "sqlite"
     dialect_name = "sqlite"
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     @staticmethod
     def _connection_options(values: dict[str, object]) -> tuple[URL, dict[str, object]]:
@@ -65,10 +65,16 @@ class SQLiteTaskWorkStore(SQLTaskWorkStore):
             async with connection.begin():
                 await connection.execute(text("BEGIN IMMEDIATE"))
                 version = await connection.scalar(text("PRAGMA user_version"))
-                if version not in (0, self.SCHEMA_VERSION):
+                if version not in (0, 1, self.SCHEMA_VERSION):
                     raise RuntimeError(f"Unsupported SQLite task schema version: {version}")
                 await connection.run_sync(self._models.Base.metadata.create_all)
-                if version == 0:
+                if version == 1:
+                    table = self._models.Work.__tablename__
+                    await connection.execute(text(
+                        f'ALTER TABLE "{table}" ADD COLUMN delivery_generation '
+                        "BIGINT NOT NULL DEFAULT 0"
+                    ))
+                if version != self.SCHEMA_VERSION:
                     await connection.execute(text(f"PRAGMA user_version={self.SCHEMA_VERSION}"))
 
     @asynccontextmanager

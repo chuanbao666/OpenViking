@@ -46,6 +46,13 @@ from openviking.service.task_tracker_concurrency import (
     run_to_completion,
 )
 
+
+def _check_owned_work(work, task_id: str, work_id: str) -> None:
+    # QueueFS imports TaskTracker, so resolve the execution context after bootstrap.
+    from openviking.storage.queuefs.delivery_lease import check_delivery_generation
+
+    check_delivery_generation(work, task_id, work_id)
+
 SYSTEM_TASK_ACCOUNT_ID = "_system"
 SYSTEM_TASK_USER_ID = "root"
 TaskStatsSnapshot = Dict[str, Dict[str, int]]
@@ -78,6 +85,7 @@ class StoreOperationCode(str, Enum):
     OPEN_WORK = "open_work"
     WORK_NOT_OPEN = "work_not_open"
     DUPLICATE = "duplicate"
+    DELIVERY_CONFLICT = "delivery_conflict"
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,7 @@ class StoreOperationResult:
     outcome: StoreOperationOutcome
     code: StoreOperationCode = StoreOperationCode.OK
     message: Optional[str] = None
+    delivery_generation: Optional[int] = None
 
     @property
     def accepted(self) -> bool:
@@ -318,6 +327,7 @@ class TaskWorkStore(Protocol):
         account_id: str,
         user_id: str,
         queue_name: Optional[str] = None,
+        expected_generation: Optional[int] = None,
     ) -> StoreOperationResult: ...
 
     async def finish_work(
@@ -653,6 +663,11 @@ class PersistentTaskStore(TaskWorkStore):
         user_id: Optional[str],
     ) -> StoreOperationResult:
         def mutate(task: TaskRecord, work_set: _WorkSet) -> StoreOperationResult:
+            from openviking.storage.queuefs.delivery_lease import get_delivery_lease
+
+            lease = get_delivery_lease()
+            if lease is not None and lease.task_id == task_id:
+                _check_owned_work(work_set.works.get(lease.work_id), task_id, lease.work_id)
             if task.status not in ACTIVE_TASK_STATUSES:
                 return StoreOperationResult.noop(
                     StoreOperationCode.ALREADY_TERMINAL,
@@ -795,6 +810,7 @@ class PersistentTaskStore(TaskWorkStore):
         self, task_id: str, work_id: str, *, account_id: str, user_id: str
     ) -> StoreOperationResult:
         def mutate(_task: TaskRecord, existing: Optional[WorkRecord]) -> _WorkMutationResult:
+            _check_owned_work(existing, task_id, work_id)
             if existing is None:
                 return _WorkMutationResult(
                     False,
@@ -851,14 +867,13 @@ class PersistentTaskStore(TaskWorkStore):
         account_id: str,
         user_id: str,
         queue_name: Optional[str] = None,
+        expected_generation: Optional[int] = None,
     ) -> StoreOperationResult:
         """Atomically admit open Work, including redelivery and reconstructed messages."""
 
         def mutate(task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
-            if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                return _WorkMutationResult(
-                    False, work, _task_state_rejection(task.status.value, "Work cannot be started")
-                )
+            from openviking.storage.queuefs.delivery_lease import DeliveryLeaseLost
+
             if work is None and queue_name is not None:
                 work = WorkRecord(
                     task_id=task_id,
@@ -876,21 +891,41 @@ class PersistentTaskStore(TaskWorkStore):
                         f"Work {work_id} is unavailable",
                     ),
                 )
+            current = work.delivery_generation
+            claimed = expected_generation is not None
+            if claimed:
+                if expected_generation != current:
+                    return _WorkMutationResult(False, work, StoreOperationResult.rejected(
+                        StoreOperationCode.DELIVERY_CONFLICT, "Work claim generation changed"
+                    ))
+                if not 0 <= current < 2**63 - 1:
+                    raise ValueError("Work delivery generation exhausted")
+                work.delivery_generation = current + 1
+            elif current:
+                raise DeliveryLeaseLost("Work claim requires expected_generation")
+
+            def rejection(result: StoreOperationResult) -> _WorkMutationResult:
+                return _WorkMutationResult(claimed, work, StoreOperationResult(
+                    result.outcome, result.code, result.message,
+                    work.delivery_generation if claimed else None,
+                ))
+
+            if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                return rejection(_task_state_rejection(task.status.value, "Work cannot be started"))
             if work.state is WorkState.CANCELLED:
-                return _WorkMutationResult(
-                    False, work, StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED)
-                )
+                return rejection(StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED))
             if not work.is_open():
-                return _WorkMutationResult(
-                    False, work, StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
-                )
+                return rejection(StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN))
             now = time.time()
             work.state = WorkState.RUNNING
             work.started_at = work.started_at or now
             work.finished_at = None
             work.updated_at = now
             task.status = TaskStatus.RUNNING
-            return _WorkMutationResult(True, work)
+            return _WorkMutationResult(True, work, StoreOperationResult(
+                StoreOperationOutcome.APPLIED,
+                delivery_generation=work.delivery_generation if claimed else None,
+            ))
 
         return await self._mutate_work(task_id, work_id, account_id, user_id, mutate)
 
@@ -910,6 +945,7 @@ class PersistentTaskStore(TaskWorkStore):
             raise ValueError(f"Non-terminal Work state: {state}")
 
         def mutate(task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
+            _check_owned_work(work, task_id, work_id)
             if work is None or not work.is_open():
                 return _WorkMutationResult(
                     False,
@@ -951,6 +987,7 @@ class PersistentTaskStore(TaskWorkStore):
         user_id: str,
     ) -> StoreOperationResult:
         def mutate(task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
+            _check_owned_work(work, task_id, work_id)
             if work is None or not work.is_open():
                 return _WorkMutationResult(
                     False,
@@ -985,6 +1022,7 @@ class PersistentTaskStore(TaskWorkStore):
         user_id: str,
     ) -> StoreOperationResult:
         def mutate(_task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
+            _check_owned_work(work, task_id, work_id)
             if work is None or work.error:
                 return _WorkMutationResult(
                     False,
@@ -1003,6 +1041,7 @@ class PersistentTaskStore(TaskWorkStore):
         self, task_id: str, work_id: str, *, account_id: str, user_id: str
     ) -> StoreOperationResult:
         def mutate(_task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
+            _check_owned_work(work, task_id, work_id)
             if work is None:
                 return _WorkMutationResult(
                     False,
@@ -1608,6 +1647,8 @@ class PersistentTaskStore(TaskWorkStore):
             assert candidate_task is not None
             assert candidate_work_set is not None
             await self._write_task_and_publish(snapshot, owner, candidate_task, candidate_work_set)
+            if mutation.result.delivery_generation is not None:
+                return mutation.result
             return StoreOperationResult.applied()
 
     async def _write_task_and_publish(

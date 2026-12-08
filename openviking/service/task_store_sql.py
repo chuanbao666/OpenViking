@@ -62,6 +62,11 @@ from openviking.service.task_store_sql_schema import (
     make_task_store_models,
     validate_table_prefix,
 )
+from openviking.storage.queuefs.delivery_lease import (
+    DeliveryLeaseLost,
+    check_delivery_generation,
+    get_delivery_lease,
+)
 from openviking.storage.sql_runtime import (
     SQLRuntime,
     get_shared_sql_runtime,
@@ -294,6 +299,7 @@ class SQLTaskWorkStore(TaskWorkStore):
             started_at=float(row.started_at) if row.started_at is not None else None,
             finished_at=float(row.finished_at) if row.finished_at is not None else None,
             updated_at=float(row.updated_at),
+            delivery_generation=int(row.delivery_generation),
         )
 
     async def _load_task(
@@ -1154,6 +1160,10 @@ class SQLTaskWorkStore(TaskWorkStore):
             row = query_result.one_or_none()
             if row is None:
                 return _not_found_result()
+            lease = get_delivery_lease()
+            if lease is not None and lease.task_id == task_id:
+                work = await self._lock_work(session, task_id, lease.work_id)
+                check_delivery_generation(work, task_id, lease.work_id)
             if row.status not in {item.value for item in ACTIVE_TASK_STATUSES}:
                 return StoreOperationResult.noop(
                     StoreOperationCode.ALREADY_TERMINAL,
@@ -1280,6 +1290,10 @@ class SQLTaskWorkStore(TaskWorkStore):
             row = query_result.one_or_none()
             if row is None:
                 return _not_found_result()
+            lease = get_delivery_lease()
+            if lease is not None and lease.task_id == task_id:
+                work = await self._lock_work(session, task_id, lease.work_id)
+                check_delivery_generation(work, task_id, lease.work_id)
             if row.status not in {item.value for item in ACTIVE_TASK_STATUSES}:
                 return StoreOperationResult.noop(
                     StoreOperationCode.ALREADY_TERMINAL,
@@ -1561,6 +1575,7 @@ class SQLTaskWorkStore(TaskWorkStore):
                 .with_for_update()
             )
             work = result.scalar_one_or_none()
+            check_delivery_generation(work, task_id, work_id)
             if work is None:
                 return StoreOperationResult.noop(StoreOperationCode.NOT_FOUND)
             await session.delete(work)
@@ -1639,6 +1654,7 @@ class SQLTaskWorkStore(TaskWorkStore):
         account_id: str,
         user_id: str,
         queue_name: Optional[str] = None,
+        expected_generation: Optional[int] = None,
     ) -> StoreOperationResult:
         Work = self._models.Work
         Task = self._models.Task
@@ -1652,8 +1668,6 @@ class SQLTaskWorkStore(TaskWorkStore):
             ).one_or_none()
             if task_row is None:
                 return _not_found_result()
-            if task_row.status not in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value):
-                return _task_state_rejection(task_row.status, "Work cannot be started")
             result = await session.execute(
                 select(Work)
                 .where(*self._work_query(Work, task_id, work_id, account_id, user_id))
@@ -1690,10 +1704,31 @@ class SQLTaskWorkStore(TaskWorkStore):
                     StoreOperationCode.WORK_NOT_OPEN,
                     f"Work {work_id} is unavailable",
                 )
+            current = work.delivery_generation
+            claimed = expected_generation is not None
+            if claimed:
+                if expected_generation != current:
+                    return StoreOperationResult.rejected(
+                        StoreOperationCode.DELIVERY_CONFLICT, "Work claim generation changed"
+                    )
+                if not 0 <= current < 2**63 - 1:
+                    raise ValueError("Work delivery generation exhausted")
+                work.delivery_generation = current + 1
+            elif current:
+                raise DeliveryLeaseLost("Work claim requires expected_generation")
+
+            def owned_result(result: StoreOperationResult) -> StoreOperationResult:
+                return StoreOperationResult(
+                    result.outcome, result.code, result.message,
+                    work.delivery_generation if claimed else None,
+                )
+
+            if task_row.status not in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value):
+                return owned_result(_task_state_rejection(task_row.status, "Work cannot be started"))
             if work.state == WorkState.CANCELLED.value:
-                return StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED)
+                return owned_result(StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED))
             if work.state in (WorkState.DONE.value, WorkState.FAILED.value):
-                return StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
+                return owned_result(StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN))
             now = time.time()
             if task_row.status == TaskStatus.PENDING.value:
                 previous = TaskRecord(
@@ -1727,7 +1762,7 @@ class SQLTaskWorkStore(TaskWorkStore):
                     updated_at=now,
                 )
             )
-            return StoreOperationResult.applied()
+            return owned_result(StoreOperationResult.applied())
 
     async def finish_work(
         self,
@@ -1755,11 +1790,12 @@ class SQLTaskWorkStore(TaskWorkStore):
                 select(Task.status).where(*self._task_query(Task, task_id, account_id, user_id))
             )
             result = await session.execute(
-                select(Work.state, Work.error, Work.context_count)
+                select(Work.state, Work.error, Work.context_count, Work.delivery_generation)
                 .where(*self._work_query(Work, task_id, work_id, account_id, user_id))
                 .with_for_update()
             )
             work = result.one_or_none()
+            check_delivery_generation(work, task_id, work_id)
             if work is None or work.state in {
                 WorkState.DONE.value,
                 WorkState.FAILED.value,
@@ -1821,11 +1857,12 @@ class SQLTaskWorkStore(TaskWorkStore):
             if task_status is None:
                 return _not_found_result()
             result = await session.execute(
-                select(Work.state, Work.requeue_count, Work.started_at)
+                select(Work.state, Work.requeue_count, Work.started_at, Work.delivery_generation)
                 .where(*self._work_query(Work, task_id, work_id, account_id, user_id))
                 .with_for_update()
             )
             work = result.one_or_none()
+            check_delivery_generation(work, task_id, work_id)
             if work is None or work.state not in {WorkState.PENDING.value, WorkState.RUNNING.value}:
                 return StoreOperationResult.noop(
                     StoreOperationCode.WORK_NOT_OPEN,
@@ -1866,11 +1903,12 @@ class SQLTaskWorkStore(TaskWorkStore):
             if not await self._lock_task(session, task_id, account_id=account_id, user_id=user_id):
                 return StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
             result = await session.execute(
-                select(Work.error)
+                select(Work.error, Work.delivery_generation)
                 .where(*self._work_query(Work, task_id, work_id, account_id, user_id))
                 .with_for_update()
             )
             work = result.one_or_none()
+            check_delivery_generation(work, task_id, work_id)
             if work is None:
                 return StoreOperationResult.noop(StoreOperationCode.WORK_NOT_OPEN)
             if work.error:
@@ -1890,11 +1928,12 @@ class SQLTaskWorkStore(TaskWorkStore):
             if not await self._lock_task(session, task_id, account_id=account_id, user_id=user_id):
                 return StoreOperationResult.noop(StoreOperationCode.NOT_FOUND)
             result = await session.execute(
-                select(Work.state, Work.error)
+                select(Work.state, Work.error, Work.delivery_generation)
                 .where(*self._work_query(Work, task_id, work_id, account_id, user_id))
                 .with_for_update()
             )
             work = result.one_or_none()
+            check_delivery_generation(work, task_id, work_id)
             if work is None:
                 return StoreOperationResult.noop(StoreOperationCode.NOT_FOUND)
             changed = False
