@@ -64,13 +64,13 @@ def test_queue_worker_closes_loop_scoped_clients_before_closing_its_loop() -> No
     class Queue:
         name = "Test"
 
-        async def size(self):
+        async def dequeue_raw(self):
             cache.get(Client)
             stop_event.set()
-            return 0
+            return None
 
         def has_dequeue_handler(self):
-            return False
+            return True
 
     QueueManager(agfs=object())._queue_worker_loop(Queue(), stop_event)
 
@@ -183,6 +183,9 @@ async def test_skill_shutdown_releases_lock_after_embedding_worker_exits(
         async def ack(self, *args):
             events.append(f"ack-{self.name}")
 
+        async def settle_dequeued(self, data, result):
+            await self.ack(data)
+
         async def dequeue(self):
             data = await self.dequeue_raw()
             await self.process_dequeued(data)
@@ -201,7 +204,10 @@ async def test_skill_shutdown_releases_lock_after_embedding_worker_exits(
         lambda *_: SimpleNamespace(),
     )
     manager = QueueManager(
-        object(), max_concurrent_semantic=concurrency, max_concurrent_embedding=concurrency
+        object(),
+        max_concurrent_semantic=concurrency,
+        max_concurrent_embedding=concurrency,
+        drain_timeout_seconds=0.05,
     )
     manager._poll_interval = 0.001
     manager.set_vlm_resolver(SimpleNamespace(get_vlm=AsyncMock(return_value=SimpleNamespace())))
@@ -221,7 +227,7 @@ async def test_skill_shutdown_releases_lock_after_embedding_worker_exits(
         stopping = asyncio.create_task(asyncio.to_thread(manager.stop))
         # Cross the concurrent worker's cancellation deadline while a physical
         # write is still active: the Skill lease must remain held.
-        await asyncio.sleep(5.2 if concurrency == 2 else 0.1)
+        await asyncio.sleep(0.1)
         assert "lock-released" not in events
         assert not manager._embedding_worker_stopped.is_set()
         release.set()

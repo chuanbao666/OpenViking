@@ -205,6 +205,7 @@ class OpenVikingService:
             max_concurrent_reindex=config.queue_workers.reindex.max_concurrent,
             max_concurrent_session_commit=config.queue_workers.session_commit.max_concurrent,
             max_concurrent_external_task=config.queue_workers.external_task.max_concurrent,
+            drain_timeout_seconds=config.queue_workers.drain_timeout_seconds,
             binding_config=binding_config,
             git_config=config.git,
             service_name=config.service_name,
@@ -224,6 +225,7 @@ class OpenVikingService:
         *,
         git_config: Optional[GitConfig] = None,
         service_name: str = DEFAULT_SERVICE_NAME,
+        drain_timeout_seconds: float = 30.0,
     ) -> None:
         """Initialize storage resources."""
         from openviking.utils.agfs_utils import RagfsBindingConfig, create_agfs_client
@@ -241,6 +243,7 @@ class OpenVikingService:
                 mount_point=queue_mount_point,
                 max_concurrent_embedding=max_concurrent_embedding,
                 max_concurrent_semantic=max_concurrent_semantic,
+                drain_timeout_seconds=drain_timeout_seconds,
                 max_concurrent_external_parse=max_concurrent_external_parse,
                 max_concurrent_add_resource=max_concurrent_add_resource,
                 max_concurrent_reindex=max_concurrent_reindex,
