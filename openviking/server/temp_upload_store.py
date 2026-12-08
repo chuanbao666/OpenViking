@@ -208,6 +208,8 @@ async def _stream_upload_to_local_temp(upload_file: Any, max_size_bytes: int) ->
             # not, so run each bounded write in the default executor rather than
             # stalling the Core worker event loop on slow local storage.
             await asyncio.to_thread(f.write, chunk)
+        if total == 0:
+            raise InvalidArgumentError("Upload file must not be empty.")
         return temp_path, total
     except Exception:
         with suppress(FileNotFoundError):
@@ -355,6 +357,10 @@ class TempUploadStore:
                 await asyncio.to_thread(f.write, chunk)
         finally:
             await asyncio.to_thread(_close_file, f)
+
+        if total == 0:
+            await asyncio.to_thread(temp_file_path.unlink)
+            raise InvalidArgumentError("Upload file must not be empty.")
 
         if upload_file.filename:
             meta_path = temp_dir / f"{temp_filename}.ov_upload.meta"

@@ -1066,7 +1066,7 @@ async def test_grep_stops_scheduling_later_batches_after_node_limit(monkeypatch)
         lambda uri, ctx=None: uri.replace("viking://", "/"),
     )
     monkeypatch.setattr(fs.agfs, "read", fake_agfs_read, raising=False)
-    monkeypatch.setattr(viking_fs_module, "_DEFAULT_GREP_FILE_CONCURRENCY", 2)
+    monkeypatch.setattr(viking_fs_module._wrapped, "_DEFAULT_GREP_FILE_CONCURRENCY", 2)
 
     result = await fs.grep("viking://resources", pattern="match", node_limit=2)
 

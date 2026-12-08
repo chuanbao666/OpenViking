@@ -46,9 +46,20 @@ def _fs(agfs):
     fs.acl_manager = SimpleNamespace(
         set_acl=AsyncMock(return_value="effective"),
         get_direct=AsyncMock(return_value=SimpleNamespace(entries=[])),
+        resolve=AsyncMock(return_value="effective"),
+        validate_principals=AsyncMock(),
         to_report=lambda uri, effective: {"uri": uri, "effective": effective},
     )
     return fs
+
+
+@pytest.mark.asyncio
+async def test_revoke_absent_principal_is_idempotent_without_identity_lookup():
+    fs = _fs(_AclAGFS(is_dir=True))
+    result = await fs.revoke_acl("viking://resources/target", "user:deleted")
+    assert result["effective"] == "effective"
+    fs.acl_manager.validate_principals.assert_not_awaited()
+    fs.acl_manager.set_acl.assert_not_awaited()
 
 
 @pytest.mark.asyncio

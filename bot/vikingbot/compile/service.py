@@ -645,7 +645,16 @@ class BotCompileService:
         connection: Mapping[str, Any],
     ) -> SanitizedCompileRequest:
         args = request.args or {}
-        if args.keys() - {"changes"}:
+        model_name = args.get("model_name")
+        if model_name is not None:
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise CompileFailure(
+                    "INVALID_ARGUMENT",
+                    "args.model_name must be a non-empty string.",
+                    stage="queued",
+                )
+            model_name = model_name.strip()
+        if args.keys() - {"changes", "model_name"}:
             raise CompileFailure(
                 "INVALID_ARGUMENT",
                 "VikingBot Compile does not implement provider-specific args.",
@@ -754,6 +763,7 @@ class BotCompileService:
                 "instruction": instruction or DEFAULT_COMPILE_INSTRUCTION,
                 "skill": canonical_skill,
                 "changes": changes,
+                "model_name": model_name,
             }
         )
 
@@ -971,7 +981,7 @@ class BotCompileService:
                     bus=self.agent_loop.bus,
                     provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
                     workspace=workspace,
-                    model=self.agent_loop.model,
+                    model=request.model_name or self.agent_loop.model,
                     temperature=self.agent_loop.temperature,
                     max_iterations=self.limits.simple_agent_iterations,
                     sandbox_manager=sandbox_manager,
@@ -1017,7 +1027,7 @@ class BotCompileService:
                             bus=self.agent_loop.bus,
                             provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
                             workspace=workspace,
-                            model=self.agent_loop.model,
+                            model=request.model_name or self.agent_loop.model,
                             temperature=self.agent_loop.temperature,
                             sandbox_manager=sandbox_manager,
                             config=task_config,
@@ -1061,7 +1071,7 @@ class BotCompileService:
                 bus=self.agent_loop.bus,
                 provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
                 workspace=workspace,
-                model=self.agent_loop.model,
+                model=request.model_name or self.agent_loop.model,
                 temperature=self.agent_loop.temperature,
                 max_iterations=self.limits.agent_iterations,
                 memory_window=self.agent_loop.memory_window,
@@ -1252,7 +1262,7 @@ class BotCompileService:
             client=client,
             sandbox=sandbox,
             provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
-            model=self.agent_loop.model,
+            model=request.model_name or self.agent_loop.model,
             temperature=self.agent_loop.temperature,
             limits=self.limits,
             request=request,

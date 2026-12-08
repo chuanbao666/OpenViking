@@ -139,6 +139,50 @@ def service_for_test(tmp_path, mode="dev"):
     return service
 
 
+@pytest.mark.parametrize("value", ["", " ", 42, []])
+async def test_compile_rejects_invalid_requested_model(tmp_path, value):
+    service = service_for_test(tmp_path)
+    request = CompileRequest(
+        **{
+            "from": ["viking://resources/input"],
+            "to": "viking://resources/output",
+            "skill": "viking://agent/skills/wiki",
+            "args": {"model_name": value},
+        }
+    )
+    with pytest.raises(CompileFailure, match="args.model_name"):
+        await service._normalize_request(request, connection={})
+
+
+async def test_compile_freezes_requested_model_during_normalization(tmp_path, monkeypatch):
+    service = service_for_test(tmp_path)
+    client = SimpleNamespace(
+        attrs=AsyncMock(side_effect=lambda uri: {"uri": uri}),
+        stat=AsyncMock(side_effect=lambda uri: {"uri": uri, "isDir": True}),
+        read_raw=AsyncMock(return_value="---\nname: wiki\ndescription: compile wiki\n---\n"),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "vikingbot.compile.service.VikingClient.create", AsyncMock(return_value=client)
+    )
+    request = CompileRequest(
+        **{
+            "from": ["viking://resources/input"],
+            "to": "viking://resources/output",
+            "skill": "viking://agent/skills/wiki",
+            "args": {"model_name": " task-model "},
+        }
+    )
+    frozen = await service._normalize_request(request, connection={})
+    assert frozen.model_name == "task-model"
+    task = compile_task()
+    task.sanitized_request = frozen
+    await service.store.create(task)
+    assert (
+        await CompileTaskStore(service.config.bot_data_path).get(task.task_id)
+    ).sanitized_request.model_name == "task-model"
+
+
 @pytest.mark.parametrize(
     "original_status", ["running", "interrupted", "failed", "cancelled", "completed"]
 )

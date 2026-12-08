@@ -645,10 +645,15 @@ class _AccessMixin:
         try:
             await self._ensure_acl_manage(uri, real_ctx)
             await self._ensure_acl_target_exists(uri, real_ctx)
-            await self.acl_manager.validate_principals([principal], real_ctx)
+            # revoke 允许删除已不存在的主体；grant 仍检查账户归属。
+            if normalized_level is not None:
+                await self.acl_manager.validate_principals([principal], real_ctx)
             direct = await self.acl_manager.get_direct(uri, real_ctx)
             entries = {entry.principal: entry for entry in direct.entries}
             if normalized_level is None:
+                if principal not in entries:
+                    effective = await self.acl_manager.resolve(uri, real_ctx)
+                    return self.acl_manager.to_report(uri, effective)
                 entries.pop(principal, None)
             else:
                 entries[principal] = AclEntry(principal, normalized_level)

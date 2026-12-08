@@ -63,6 +63,7 @@ from openviking.storage.abstract_overview import (
     AbstractOverviewFormatError,
     body_for_preview,
     is_abstract_overview_uri,
+    parse_abstract_overview,
     render_abstract_overview,
 )
 from openviking.storage.acl import AclAction, AclMode, AclSpec
@@ -659,7 +660,18 @@ class FSService:
                 include_overview=False,
             )
 
-        await create()
+        if acl is not None:
+            # 返回前等初始权限落到主键记录，避免异步 Embedding 暴露默认权限。
+            await run_tracked_operation(
+                "mkdir",
+                account_id=ctx.account_id,
+                user_id=ctx.user.user_id,
+                operation=create,
+                wait=True,
+                resource_id=directory_uri,
+            )
+        else:
+            await create()
 
     def _tree_lock_request(self, uri: str, ctx: RequestContext) -> Dict[str, str]:
         """Lock the target subtree, including when the target does not exist."""
@@ -2438,8 +2450,19 @@ class FSService:
                         ContextLevel.ABSTRACT, uri, "This is the compile generated folder"
                     )
                     await viking_fs.write_file(f"{uri}/{name}", raw, ctx=ctx, lease_ref=lease)
-                if not body_for_preview(raw).strip():
-                    raise InvalidArgumentError(f"Directory summary is empty: {uri}/{name}")
+                document = parse_abstract_overview(raw)
+                if not document.body.strip():
+                    if level != 0 or document.is_manual_abstract:
+                        raise InvalidArgumentError(f"Directory summary is empty: {uri}/{name}")
+                    # 自动空摘要沿用缺失摘要的正文，保留来源与新鲜度。
+                    raw = render_abstract_overview(
+                        ContextLevel.ABSTRACT,
+                        document.metadata.get("directory") or uri,
+                        "This is the compile generated folder",
+                        document.metadata,
+                    )
+                    await viking_fs.write_file(f"{uri}/{name}", raw, ctx=ctx, lease_ref=lease)
+                    progress["repaired_abstract"] = True
                 summaries[level] = raw
         finally:
             await run_to_completion(lambda: agfs.pathlock_release(lease))
@@ -2452,6 +2475,14 @@ class FSService:
         indexed = {record["level"] for record in existing}
         expected = set(summaries) | indexed
         missing = set(summaries) - indexed
+        if (
+            progress.get("repaired_abstract")
+            or any(record.get("level") == 0 and not record.get("abstract") for record in existing)
+        ) and not any(
+            record.get("level") == 0 and record.get("abstract") == body_for_preview(summaries[0])
+            for record in existing
+        ):
+            missing.add(0)
         if missing and time.time() - progress.get("last_index_enqueue", 0) >= 300:
             # Failed embeddings must not fail this retryable Task or its Compile caller.
             with detach_task_context():

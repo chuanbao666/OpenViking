@@ -78,6 +78,7 @@ class SanitizedCompileRequest(BaseModel):
     skill: str
     # The OV service freezes the directory plan before submitting this execution.
     changes: dict[str, Any] | None = None
+    model_name: str | None = None
 
 
 def has_directory_plan(changes: dict[str, Any] | None) -> bool:

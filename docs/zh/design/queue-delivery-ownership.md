@@ -37,3 +37,10 @@ server.timeout_graceful_shutdown 默认 30 秒，传入单进程及多进程 uvi
 该预算用于 HTTP 在途请求，之后 lifespan 才排空 Worker；两者不是同一个计时器。
 Pod 的 terminationGracePeriodSeconds 需覆盖摘流、HTTP、Worker 排空与存储关闭，
 部署侧不能仅按 HTTP 的 30 秒设置。此分支不修改 Chart。
+
+Session commit 在根消息改写前，将冻结的发布 payload 保存到原 Task.auth，
+同时保存稳定 Queue ID 和 Work ID。中断后的恢复扫描先核对归档原文与 Phase 1 标记，
+再在原 Session 锁内补齐根改写，保留中断后追加的消息；归档发布锁隔离在线发布者。
+队列确认后才写 enqueue_complete_work_ids，未知回执不会把可恢复 Work 提前判失败。
+补发复用同一 Queue ID；只有原 Task 仍 pending/running 且发布未完成时才执行。
+恢复扫描在 recover 时加载持久记录，并随 queue_worker 角色启动/停止；API 查询不会补投。

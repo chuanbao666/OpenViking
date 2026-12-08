@@ -482,6 +482,32 @@ def compile_service_for_test(pipeline, task, monkeypatch):
     return service
 
 
+async def test_pipeline_uses_requested_model_without_changing_default(pipeline, monkeypatch):
+    task = SimpleNamespace(status="running", meta={}, result=None)
+    service = compile_service_for_test(pipeline, task, monkeypatch)
+    captured = []
+
+    def make_pipeline(**kwargs):
+        captured.append(kwargs["model"])
+        return pipeline
+
+    monkeypatch.setattr("vikingbot.compile.service.Pipeline", make_pipeline)
+    await configure_pipeline(pipeline)
+    request = pipeline.request.model_copy(update={"model_name": "task-model"})
+    await service._run_pipeline(
+        task_id="test",
+        request=request,
+        client=pipeline.client,
+        sandbox=pipeline.files.sandbox,
+        skill_text=pipeline.skill,
+        source_files=[request.from_[0] + "/one.md"],
+        usage={},
+        agent_runner=pipeline.model.agent_runner,
+    )
+    assert captured == ["task-model"]
+    assert service.agent_loop.model == "test-model"
+
+
 @pytest.mark.parametrize("case", ["normal", "cancelled", "conflict", "source", "worker", "sibling"])
 async def test_service_publishes_final_markdown_with_batch_write_and_honors_cancel(
     pipeline, monkeypatch, case

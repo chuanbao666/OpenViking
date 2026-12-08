@@ -243,7 +243,10 @@ class ExternalTaskService:
                 continue
             # Queue admission can mark waiting work running before Runtime submission.
             if task.stage in {None, "queued"}:
-                auth = await self._task_auth(task.task_id, task.account_id, task.user_id)
+                # 恢复只读取执行检查点，坏凭据交给对应 Task 消费路径处理。
+                auth = await get_task_tracker().get_task_auth(
+                    task.task_id, account_id=task.account_id, user_id=task.user_id
+                )
                 if not self._has_target_claim(task, auth):
                     continue
             key = self._serialization_key(task)
