@@ -859,6 +859,7 @@ def test_generate_plugin_config_strips_legacy_multiwrite_fields(tmp_path):
         "disable_ssl": True,
         "use_path_style": False,
         "directory_marker_mode": None,
+        "cache_enabled": True,
         "disable_batch_delete": False,
         "normalize_encoding_chars": "#?",
         "auto_detect_content_type": False,

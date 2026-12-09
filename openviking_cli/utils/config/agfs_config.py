@@ -66,6 +66,11 @@ class S3Config(BaseModel):
         description="true represent UsePathStyle for MinIO and some S3-compatible services; false represent VirtualHostStyle for TOS  and some S3-compatible services.",
     )
 
+    cache_enabled: bool = Field(
+        default=True,
+        description="Enable local directory/stat caches; disable for shared multi-process storage.",
+    )
+
     directory_marker_mode: DirectoryMarkerMode = Field(
         default=DirectoryMarkerMode.EMPTY,
         description="How to persist S3 directory markers: 'none' skips marker creation, 'empty' writes a zero-byte marker, and 'nonempty' writes a non-empty marker payload. Defaults to 'empty'.",
