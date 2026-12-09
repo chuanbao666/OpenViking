@@ -734,9 +734,11 @@ class PersistentTaskStore(TaskWorkStore):
         """Settle Inline without waiting for its process; local cancellation follows separately."""
         now = time.time()
         for work in work_set.works.values():
-            if work.state is WorkState.PENDING or (
-                work.state is WorkState.RUNNING and work.queue_name == "Inline"
-            ):
+            if (
+                work.state is WorkState.PENDING
+                and work.delivery_generation == 0
+                and work.started_at is None
+            ) or (work.state is WorkState.RUNNING and work.queue_name == "Inline"):
                 work.state = WorkState.CANCELLED
                 work.finished_at = work.updated_at = now
         work_set.open_count = sum(work.is_open() for work in work_set.works.values())
@@ -777,6 +779,7 @@ class PersistentTaskStore(TaskWorkStore):
             account_id,
             user_id,
             mutate,
+            claiming=True,
         )
 
     async def reconcile_delivery(
@@ -807,6 +810,7 @@ class PersistentTaskStore(TaskWorkStore):
             account_id,
             user_id,
             mutate,
+            claiming=True,
         )
 
     async def discard_work(
@@ -874,9 +878,19 @@ class PersistentTaskStore(TaskWorkStore):
         """Atomically admit open Work, including redelivery and reconstructed messages."""
 
         def mutate(task: TaskRecord, work: Optional[WorkRecord]) -> _WorkMutationResult:
-            if task.status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            if task.status not in (
+                TaskStatus.PENDING,
+                TaskStatus.RUNNING,
+                TaskStatus.CANCELLING,
+            ):
                 return _WorkMutationResult(
                     False, work, _task_state_rejection(task.status.value, "Work cannot be started")
+                )
+            if task.status is TaskStatus.CANCELLING and (
+                work is None or (not delivery_token and work.state is WorkState.RUNNING)
+            ):
+                return _WorkMutationResult(
+                    False, work, StoreOperationResult.rejected(StoreOperationCode.ALREADY_CANCELLED)
                 )
             if work is None and queue_name is not None:
                 work = WorkRecord(
@@ -923,7 +937,8 @@ class PersistentTaskStore(TaskWorkStore):
             work.started_at = work.started_at or now
             work.finished_at = None
             work.updated_at = now
-            task.status = TaskStatus.RUNNING
+            if task.status is not TaskStatus.CANCELLING:
+                task.status = TaskStatus.RUNNING
             return _WorkMutationResult(
                 True,
                 work,
