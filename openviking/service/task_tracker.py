@@ -1005,6 +1005,16 @@ class TaskTracker:
                 )
                 next_poll_interval = min(_WAIT_MAX_POLL_INTERVAL, next_poll_interval * 2)
 
+    async def list_active_session_commits_for_recovery(
+        self, status: TaskStatus, *, before: tuple[float, str] | None = None
+    ) -> List[TaskRecord]:
+        """供内部恢复使用：同一页包含发布意图与确认标记，避免逐条读取。"""
+        if status not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            return []
+        return await self._store.list(
+            task_type="session_commit", status=status.value, limit=100, before=before
+        )
+
     async def list_tasks(
         self,
         task_type: Optional[str] = None,
