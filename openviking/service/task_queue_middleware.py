@@ -5,6 +5,7 @@
 import asyncio
 from typing import TYPE_CHECKING
 
+from openviking.observability.log_safety import short_hash
 from openviking.service.task_store import (
     StoreOperationCode,
     StoreOperationResult,
@@ -29,6 +30,9 @@ from openviking.storage.queuefs.queue_middleware import (
     ProcessNext,
     QueueMiddleware,
 )
+from openviking_cli.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from openviking.service.task_tracker import TaskTracker
@@ -179,6 +183,10 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
             await self._tracker.register_running_task(
                 metadata.task_id, work_id=metadata.work_id, **owner
             )
+            logger.info(
+                "queue work started queue=%s work_hash=%s delivery_generation=%s",
+                ctx.queue, short_hash(metadata.work_id), started.delivery_generation,
+            )
             with bind_task_context(
                 metadata.task_id,
                 metadata.account_id,
@@ -225,6 +233,10 @@ class TaskWorkQueueMiddleware(QueueMiddleware):
         finally:
             if registering:
                 await self._tracker.unregister_running_task(metadata.task_id)
+                logger.info(
+                    "queue work finished queue=%s work_hash=%s delivery_generation=%s",
+                    ctx.queue, short_hash(metadata.work_id), started.delivery_generation,
+                )
 
     async def _persist_result(
         self,

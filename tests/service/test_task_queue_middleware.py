@@ -381,7 +381,10 @@ async def test_cancellation_during_sync_enqueue(file_task_tracker, committed, se
     assert await tracker.get_work_state("task-1", work_id, **OWNER) is WorkState.DONE
 
 
-async def test_successful_process_records_context_and_vector_count(tracked_queue):
+async def test_successful_process_records_context_and_vector_count(tracked_queue, caplog):
+    from openviking.observability.log_safety import short_hash
+
+    caplog.set_level("INFO", logger="openviking.service.task_queue_middleware")
     queue, tracker, transport = tracked_queue
     message = await enqueue_task(queue, tracker, transport)
     metadata = extract_task_metadata(message)
@@ -407,6 +410,13 @@ async def test_successful_process_records_context_and_vector_count(tracked_queue
     assert len(seen) == 1
     assert await tracker.get_context_count("task-1", **OWNER) == 1
     assert (await tracker.build_queue_status("task-1", **OWNER))["Embedding"]["processed"] == 1
+    events = [record.message for record in caplog.records
+              if record.name == "openviking.service.task_queue_middleware"]
+    assert events == [
+        f"queue work {state} queue=Embedding work_hash={short_hash(metadata.work_id)} "
+        "delivery_generation=None"
+        for state in ("started", "finished")
+    ]
 
 
 async def test_requeue_keeps_work_open_for_redelivery(tracked_queue):

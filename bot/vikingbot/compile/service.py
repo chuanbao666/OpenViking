@@ -493,6 +493,22 @@ class BotCompileService:
             return None
         if task is None or task.principal_scope != principal_scope:
             return None
+        if task.status not in TERMINAL_STATUSES and task.status != "cancelling":
+            owner = self.store.claim_execution(task_id)
+            if owner is not None:
+                try:
+                    # 活副本只读识别孤立执行；持锁重读，避免把已恢复或已取消任务判为中断。
+                    task = await self.store.get(task_id)
+                    if task is None or task.principal_scope != principal_scope:
+                        return None
+                    if task.status not in TERMINAL_STATUSES and task.status != "cancelling":
+                        task.status = "failed"
+                        task.error = CompileErrorInfo(
+                            code="BOT_RESTARTED",
+                            message="VikingBot executor exited before the compile task completed.",
+                        )
+                finally:
+                    owner.close()
         return task.public_dict(include_recovery_proof=include_recovery_proof)
 
     async def cancel_task(self, task_id: str, *, principal_scope: str) -> dict[str, Any] | None:

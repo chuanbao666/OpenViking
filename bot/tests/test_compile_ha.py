@@ -227,10 +227,75 @@ async def test_status_lookup_is_read_only_and_does_not_recover(tmp_path):
     await service.store.create(compile_task())
     before = service.store._path("cmp_ha").read_bytes()
     service.start = AsyncMock(side_effect=AssertionError("read must not start recovery"))
-    assert (await service.get_task("cmp_ha", principal_scope="principal"))["status"] == "running"
-    assert await service.get_task("cmp_ha", principal_scope="stranger") is None
+    # running 的前提是实际执行者仍持锁；查询不启动服务或改写记录。
+    owner = service.store.claim_execution("cmp_ha")
+    try:
+        assert (await service.get_task("cmp_ha", principal_scope="principal"))["status"] == "running"
+        assert await service.get_task("cmp_ha", principal_scope="stranger") is None
+        assert service.store._path("cmp_ha").read_bytes() == before
+        assert not service._tasks
+    finally:
+        owner.close()
+
+
+async def test_started_replica_reports_crashed_owner_without_rewriting_record(tmp_path):
+    service = service_for_test(tmp_path)
+    await service.start()
+    await service.store.create(compile_task())
+    before = service.store._path("cmp_ha").read_bytes()
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(
+        target=_hold_execution, args=(str(service.config.bot_data_path), child)
+    )
+    process.start()
+    try:
+        assert await asyncio.to_thread(parent.poll, 10)
+        assert parent.recv()
+        assert (await service.get_task("cmp_ha", principal_scope="principal"))["status"] == "running"
+        process.kill()
+        await asyncio.to_thread(process.join, 5)
+        assert await service.get_task("cmp_ha", principal_scope="stranger") is None
+        status = await service.get_task("cmp_ha", principal_scope="principal")
+        assert status["status"] == "failed"
+        assert status["error"]["code"] == "BOT_RESTARTED"
+        assert "sanitized_request" not in status and "principal_scope" not in status
+        assert service.store._path("cmp_ha").read_bytes() == before
+        assert not service._tasks
+
+        service._normalize_request = AsyncMock(side_effect=AssertionError("frozen input required"))
+        service._run_task = AsyncMock()
+        accepted = await service.create_task(
+            CompileRequest(**{
+                "from": ["viking://resources/changed"],
+                "to": "viking://resources/changed",
+                "skill": "viking://agent/skills/changed",
+            }),
+            principal_scope="principal", task_id="cmp_ha",
+        )
+        await asyncio.gather(*service._tasks)
+        assert accepted.task_id == "cmp_ha"
+        assert service._run_task.await_args.args[1].instruction == "Frozen input"
+        assert (await service.store.get("cmp_ha")).meta["restarts"] == 1
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join(5)
+        parent.close()
+        child.close()
+        await service.close()
+
+
+@pytest.mark.parametrize("status", ["cancelling", "cancelled", "completed", "failed"])
+async def test_status_lookup_preserves_cancellation_and_terminal_records(tmp_path, status):
+    service = service_for_test(tmp_path)
+    task = compile_task(status=status)
+    if status == "failed":
+        task.error = CompileErrorInfo(code="BUSINESS_FAILURE", message="test")
+    await service.store.create(task)
+    before = service.store._path("cmp_ha").read_bytes()
+    assert (await service.get_task("cmp_ha", principal_scope="principal"))["status"] == status
     assert service.store._path("cmp_ha").read_bytes() == before
-    assert not service._tasks
 
 
 async def test_resume_requires_principal_and_authenticated_connection(tmp_path):

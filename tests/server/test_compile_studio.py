@@ -31,6 +31,101 @@ def test_local_compile_uses_configured_poll_interval():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("status", "error_code", "restarts", "resumes"),
+    [
+        ("failed", "BOT_RESTARTED", 0, True),
+        ("failed", "BOT_RESTARTED", 2, True),
+        ("failed", "BOT_RESTARTED", 3, False),
+        ("failed", "BUSINESS_FAILURE", 0, False),
+        ("cancelled", "BOT_RESTARTED", 0, False),
+    ],
+)
+async def test_compile_runtime_restart_resumes_original_delivery(
+    monkeypatch, status, error_code, restarts, resumes
+):
+    import httpx
+    import ragfs_python
+
+    import openviking.service.compile_service as module
+    from openviking.service.compile_service import CompileService
+    from openviking.storage.queuefs.external_task_processor import ExternalTaskProcessor
+    from openviking.storage.queuefs.queue_manager import QueueManager
+    from openviking_cli.utils.config.open_viking_config import CompileApiConfig
+
+    tracker = TaskTracker(PersistentTaskStore(_FakeAgfs()))
+    monkeypatch.setattr("openviking.service.task_tracker._instance", tracker)
+    backend = ragfs_python.RAGFSBindingClient()
+    backend.mount("queuefs", "/queue", {"backend": "memory"})
+    manager = QueueManager(backend)
+    monkeypatch.setattr("openviking.storage.queuefs.get_queue_manager", lambda: manager)
+    tasks = ExternalTaskService()
+    provider = CompileService(
+        CompileApiConfig(base_url="http://runtime"), tasks, SimpleNamespace()
+    )
+    provider.on_start = AsyncMock(return_value=None)
+    tasks.register(provider)
+    queue = manager.get_queue(
+        manager.EXTERNAL_TASK, dequeue_handler=ExternalTaskProcessor(tasks), allow_create=True
+    )
+    payload = {
+        "from": ["viking://resources/source"],
+        "to": "viking://resources/wiki",
+        "skill": "viking://system/compile/example-skills/llm-wiki",
+        "args": {"project": "original"},
+    }
+    private = {"args": {"user_key": "synthetic-private-key"}}
+    runtime_payload = {**payload, "args": {**payload["args"], **private["args"]}}
+    submissions, polls = [], []
+
+    def runtime(request):
+        body = json.loads(request.content)
+        if request.url.path == "/runtime/v1/tasks":
+            submissions.append((request.headers["Idempotency-Key"], body))
+            return httpx.Response(202, json={"session_id": submissions[-1][0]})
+        if request.url.path.endswith("/archive"):
+            return httpx.Response(200, json={})
+        polls.append(body)
+        if len(submissions) == 2:
+            return httpx.Response(
+                200, json={"status": "completed", "stage": "done", "result": {"ok": True}}
+            )
+        return httpx.Response(200, json={
+            "status": status, "stage": "compile: interrupted",
+            "error": {"code": error_code, "message": "executor interrupted"},
+            "meta": {"restarts": restarts},
+        })
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        module.httpx, "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(runtime), **kwargs),
+    )
+    ctx = RequestContext(user=UserIdentifier("acme", "alice"), role=Role.USER)
+    owner = {"account_id": "acme", "user_id": "alice"}
+    try:
+        task = await tasks.create(
+            "compile", resource_id=None, payload=payload, private_payload=private, ctx=ctx
+        )
+        await queue.dequeue()
+        original = await tracker.get(task.task_id, **owner)
+        assert original.status is (
+            TaskStatus.COMPLETED if resumes else TaskStatus(status)
+        )
+        assert len(submissions) == (2 if resumes else 1)
+        assert all(task_id == task.task_id for task_id, _ in submissions)
+        assert all(body == {"task_type": "compile", "payload": runtime_payload}
+                   for _, body in submissions)
+        assert all(body == {"session_id": task.task_id, "args": runtime_payload["args"]}
+                   for body in polls)
+        assert len(await tracker.list_tasks(task_type="compile", limit=None, **owner)) == 1
+        assert not await tracker.has_work(task.task_id, **owner)
+        assert await queue.snapshot() == []
+    finally:
+        backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "wait_at",
     [
         "admission",

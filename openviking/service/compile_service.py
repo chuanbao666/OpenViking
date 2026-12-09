@@ -63,6 +63,7 @@ logger = get_logger(__name__)
 _ACTIVE_STATUSES = frozenset({"accepted", "pending", "running", "committing"})
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _MAX_SOURCE_DIRECTORIES = 100
+_MAX_RUNTIME_RESTARTS = 3
 
 # Sentinel --skill value that routes a Compile request to in-process memory
 # consolidation instead of the VikingBot agent path. It is not a real Skill URI.
@@ -872,14 +873,40 @@ class CompileService:
         payload: Mapping[str, Any] | None = None,
         private_payload: Mapping[str, Any] | None = None,
     ) -> ExternalTaskSnapshot:
-        """Query Runtime using args from the task's persisted public and private payloads."""
-        return self._snapshot(
-            await self._client().get(
-                external_task_id,
+        """Query Runtime and resume interrupted execution with its original identity."""
+        client = self._client()
+        args = self._merge_args(payload, private_payload)
+        status = await client.get(external_task_id, connection=connection, args=args)
+        snapshot = self._snapshot(status)
+        restarts = status.meta.get("restarts", 0)
+        if (
+            snapshot.status == "failed"
+            and snapshot.error_code == "BOT_RESTARTED"
+            and payload
+            and type(restarts) is int
+            and 0 <= restarts < _MAX_RUNTIME_RESTARTS
+        ):
+            # Bot 以同 ID 接续冻结输入；不重新计算增量，也不重投业务失败或取消。
+            request = {key: value for key, value in payload.items() if key != "compile"}
+            if args is not None:
+                request["args"] = args
+            accepted = await client.create(
+                {"task_type": self.task_type, "payload": request},
                 connection=connection,
-                args=self._merge_args(payload, private_payload),
+                idempotency_key=external_task_id,
             )
-        )
+            if accepted.session_id != external_task_id:
+                raise ExternalTaskError(
+                    "INVALID_RESPONSE", "Compile recovery changed the task identity", transient=False
+                )
+            logger.info(
+                "compile execution resumed session_hash=%s restarts=%s",
+                short_hash(external_task_id), restarts + 1,
+            )
+            snapshot = self._snapshot(
+                await client.get(external_task_id, connection=connection, args=args)
+            )
+        return snapshot
 
     async def cancel(
         self,
