@@ -17,10 +17,10 @@ openviking-server --config ov.conf --roles scheduler
 `--workers` 指定进程数，各 worker 加载相同角色。
 各节点注册 `/health`、`/ready`，以及需要鉴权的
 `/api/v1/system/status`、`/api/v1/system/wait`、`/api/v1/system/consistency`。
-`/metrics` 按配置启用。其他路由和 MCP 要求 `api`，`--with-bot` 也要求 `api`。
+`/metrics` 按配置启用。其他路由和 MCP 要求 `api`。`--with-bot` 支持 `api`，也支持单进程的独立 `queue_worker`；后者须在 `bot.ov_server.server_url` 配置可达的业务 API 地址。
 
 - OAuth 或内嵌 Gateway（`gateway.enabled: true`）要求所有角色同进程部署，保证 Account/User 删除完整。
-- 使用内置 VikingBot 的 Skill Compile 要求 `api` 和 `queue_worker` 同进程运行；拆分时，两端配置 `compile_api.base_url`，指向共同可访问的 Compile Runtime。
+- API 和独立 queue_worker 可以分别托管 VikingBot，未配置 `compile_api.base_url` 时使用自身的本地 Bot；显式地址继续使用外部 Compile Runtime。部署编排可通过 `VIKINGBOT_RUNTIME_ID` 为托管 Bot 隔离状态目录，业务文件仍使用共享 OV 存储。
 
 启动先准备存储和账户能力、恢复任务，再激活角色。
 SIGINT/SIGTERM 先停生产者、排空消费者及写入，再关闭依赖；无法排空时保留依赖。

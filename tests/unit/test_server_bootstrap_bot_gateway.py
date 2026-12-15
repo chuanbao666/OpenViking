@@ -32,6 +32,7 @@ def test_start_vikingbot_gateway_forces_localhost_host(monkeypatch):
 
     monkeypatch.setattr(bootstrap.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(bootstrap, "_wait_for_bot_ready", lambda *_: None)
+    monkeypatch.setenv("VIKINGBOT_RUNTIME_ID", "api-pod-1")
 
     process = bootstrap._start_vikingbot_gateway(enable_logging=False, log_dir="/tmp/logs")
 
@@ -44,6 +45,7 @@ def test_start_vikingbot_gateway_forces_localhost_host(monkeypatch):
     assert captured["cmd"][captured["cmd"].index("--port") + 1] == str(
         bootstrap.VIKINGBOT_DEFAULT_PORT
     )
+    assert captured["env"]["VIKINGBOT_RUNTIME_ID"] == "api-pod-1"
 
 
 def test_start_vikingbot_gateway_uses_custom_port(monkeypatch):

@@ -142,6 +142,15 @@ def load_config() -> Config:
             else:
                 bot_data["storage_workspace"] = "~/.openviking/data"
 
+            runtime_id = os.environ.get("VIKINGBOT_RUNTIME_ID")
+            if runtime_id:
+                if Path(runtime_id).name != runtime_id or runtime_id in {".", ".."}:
+                    raise ValueError("VIKINGBOT_RUNTIME_ID must be a single path component")
+                # 业务文件仍共享，launcher 托管的 Bot 会话和任务状态按副本隔离。
+                bot_data["storage_workspace"] = str(
+                    Path(bot_data["storage_workspace"]).expanduser() / ".bot-runtime" / runtime_id
+                )
+
             # Extract the root VLM config. When Bot does not explicitly configure
             # agents.model or agents.credentials, the runtime inherits this
             # complete config rather than only the flattened primary model.

@@ -19,10 +19,12 @@ openviking-server --config ov.conf --roles scheduler
 Every node registers `/health`, `/ready`,
 and the authenticated `/api/v1/system/status`, `/api/v1/system/wait`,
 `/api/v1/system/consistency`; `/metrics` is enabled through its configuration.
-Other routes and MCP require `api`; `--with-bot` also requires `api`.
+Other routes and MCP require `api`. `--with-bot` supports `api` or a dedicated
+single-process `queue_worker`. The latter requires a reachable business API URL
+in `bot.ov_server.server_url`.
 
 - OAuth and embedded Gateway (`gateway.enabled: true`) require all roles in the same process to keep Account/User deletion complete.
-- Skill Compile with the built-in VikingBot requires `api` and `queue_worker` in the same process. For separate roles, configure `compile_api.base_url` on both to reach a shared Compile Runtime.
+- API and dedicated queue workers can each manage VikingBot. Without `compile_api.base_url`, Compile uses that process's local Bot; an explicit URL selects an external Runtime. Deployment orchestration may set `VIKINGBOT_RUNTIME_ID` to isolate managed Bot state while business files remain in shared OV storage.
 
 Startup prepares storage and account capabilities, recovers tasks, then activates roles.
 SIGINT/SIGTERM stops producers, drains consumers and writes, then closes dependencies;

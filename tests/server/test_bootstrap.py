@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,8 +67,16 @@ def test_main_resolves_cli_host_and_preserves_config_port(
     assert f"OpenViking HTTP Server is running on {expected_host}:1933" in capsys.readouterr().out
 
 
-def test_main_enables_bot_logging_when_with_bot_comes_from_config(monkeypatch):
-    config = ServerConfig(host="127.0.0.1", port=1933, with_bot=True)
+@pytest.mark.parametrize(
+    ("role", "workers"), [("api", 1), ("queue_worker", 1), ("queue_worker", 2), ("scheduler", 1)]
+)
+def test_main_enables_bot_logging_when_with_bot_comes_from_config(
+    monkeypatch, tmp_path, role, workers
+):
+    config = ServerConfig(host="127.0.0.1", port=1933, with_bot=True, roles=[role], workers=workers)
+    path = tmp_path / "ov.conf"
+    path.write_text(json.dumps({"bot": {"ov_server": {"server_url": "http://cluster-api:1933"}}}))
+    monkeypatch.setattr(bootstrap, "resolve_config_path", lambda *args: path)
     captured: dict[str, object] = {}
     bot_process = object()
 
@@ -102,6 +111,7 @@ def test_main_enables_bot_logging_when_with_bot_comes_from_config(monkeypatch):
                 "enable_logging": enable_logging,
                 "log_dir": log_dir,
                 "port": port,
+                "server_url": kwargs["managed_server_url"],
             }
         )
         return bot_process
@@ -110,13 +120,39 @@ def test_main_enables_bot_logging_when_with_bot_comes_from_config(monkeypatch):
     monkeypatch.setattr(bootstrap, "_stop_vikingbot_gateway", lambda process: None)
     monkeypatch.setattr(bootstrap, "_run_restartable_server", lambda *args, **kwargs: False)
 
+    if role == "scheduler" or workers > 1:
+        with pytest.raises(ValueError, match="single queue_worker"):
+            bootstrap.main()
+        assert captured == {}
+        return
+
     bootstrap.main()
 
     assert captured == {
         "enable_logging": True,
         "log_dir": "/tmp/bot-logs",
         "port": bootstrap.VIKINGBOT_DEFAULT_PORT,
+        "server_url": "http://cluster-api:1933"
+        if role == "queue_worker"
+        else "http://127.0.0.1:1933",
     }
+
+
+@pytest.mark.parametrize(
+    "value", [None, "", "http://", "file:///data", "http://user:password@api:1933"]
+)
+def test_worker_bot_requires_an_explicit_http_callback(tmp_path, value):
+    path = tmp_path / "ov.conf"
+    path.write_text(json.dumps({"bot": {"ov_server": {"server_url": value}}}))
+    with pytest.raises(ValueError, match="bot.ov_server.server_url"):
+        bootstrap._worker_bot_server_url(path)
+
+
+def test_worker_bot_callback_expands_environment(monkeypatch, tmp_path):
+    path = tmp_path / "ov.conf"
+    path.write_text('{"bot":{"ov_server":{"server_url":"${TEST_BOT_API}/"}}}')
+    monkeypatch.setenv("TEST_BOT_API", "https://cluster-api:1933")
+    assert bootstrap._worker_bot_server_url(path) == "https://cluster-api:1933"
 
 
 def test_bot_alias_propagates_resolved_config_to_workers(monkeypatch):

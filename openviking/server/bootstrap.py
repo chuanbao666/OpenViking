@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 from typing import Iterator, NoReturn, Optional
+from urllib.parse import urlsplit
 
 import uvicorn
 
@@ -145,6 +146,22 @@ def _resolve_default_bot_log_dir(config_path: Optional[str]) -> str:
         return str(Path(workspace).expanduser().resolve() / "bot" / "logs")
     except Exception:
         return str(default_log_dir)
+
+
+def _worker_bot_server_url(config_path: Path | None) -> str:
+    """后台托管 Bot 必须回调显式业务 API，不能使用自身的健康检查入口。"""
+    if config_path is None:
+        raise ValueError("queue_worker with Bot requires a configuration file")
+    data = json.loads(expand_config_environment(config_path.read_text(encoding="utf-8-sig")))
+    bot = data.get("bot", {})
+    server = bot.get("ov_server", {}) if isinstance(bot, dict) else {}
+    value = server.get("server_url") if isinstance(server, dict) else None
+    url = urlsplit(value) if isinstance(value, str) else urlsplit("")
+    if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
+        raise ValueError(
+            "queue_worker with Bot requires bot.ov_server.server_url as an HTTP(S) API URL"
+        )
+    return value.rstrip("/")
 
 
 def _resolve_cli_config_for_bot(config_path: Optional[str]) -> Optional[str]:
@@ -449,8 +466,12 @@ def _main(recovery):
         config.roles = ServerConfig(roles=[role.strip() for role in args.roles.split(",")]).roles
     if config.workers < 1:
         raise ValueError("--workers must be at least 1")
+    bot_server_url = get_server_url_from_server_data(config)
     if config.with_bot and "api" not in config.roles:
-        raise ValueError("--with-bot requires the api role")
+        if config.roles != ["queue_worker"] or config.workers != 1:
+            raise ValueError("--with-bot requires the api role or a single queue_worker")
+        # 后台角色没有文件 API，必须显式提供托管 Bot 的业务回调入口。
+        bot_server_url = _worker_bot_server_url(resolved_config_path)
     validate_server_config(config)
 
     if recovery.pending and config.workers > 1:
@@ -482,7 +503,7 @@ def _main(recovery):
             bot_log_dir,
             bot_port,
             config_path=args.config,
-            managed_server_url=get_server_url_from_server_data(config),
+            managed_server_url=bot_server_url,
         )
         if bot_process is None:
             print(
