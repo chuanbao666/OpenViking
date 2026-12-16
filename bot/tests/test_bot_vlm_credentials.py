@@ -1,6 +1,6 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from typer.testing import CliRunner
@@ -11,6 +11,46 @@ from vikingbot.providers.vlm_adapter import VLMProviderAdapter
 from openviking.models.vlm import MultiCredentialVLM
 from openviking.models.vlm.backends.litellm_vlm import LiteLLMVLMProvider
 from openviking.models.vlm.retry_vlm import RetryVLM
+
+
+def test_compile_model_override_uses_task_owned_client(monkeypatch):
+    config = {
+        "provider": "volcengine",
+        "model": "default-model",
+        "api_key": "test-only-key",
+        "api_base": "https://ark.invalid",
+    }
+    original = SimpleNamespace(provider="volcengine", config=config)
+    created = []
+
+    def create_backend(settings):
+        backend = SimpleNamespace(config=settings, close=Mock())
+        created.append(backend)
+        return backend
+
+    monkeypatch.setattr("vikingbot.providers.vlm_adapter.VLMFactory.create", create_backend)
+    provider = VLMProviderAdapter(original, "default-model")
+    first = provider.for_compile_model("ep-first")
+    second = provider.for_compile_model("ep-second")
+
+    assert provider.get_default_model() == "default-model"
+    assert original.config == config and config["model"] == "default-model"
+    assert first._vlm is not second._vlm
+    assert first._vlm.config == {**config, "model": "ep-first"}
+    assert second._vlm.config == {**config, "model": "ep-second"}
+    first.close()
+    created[0].close.assert_called_once()
+    created[1].close.assert_not_called()
+
+
+@pytest.mark.parametrize("provider_name,failover", [("openai", False), ("volcengine", True)])
+def test_compile_model_override_rejects_unsupported_credentials(provider_name, failover):
+    backend = SimpleNamespace(provider=provider_name, config={})
+    if failover:
+        backend.stream_with_failover = Mock()
+    provider = VLMProviderAdapter(backend, "default-model")
+    with pytest.raises(ValueError, match="single configured Ark credential"):
+        provider.for_compile_model("ep-selected")
 
 
 def _write_config(tmp_path, monkeypatch, data):

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import time
@@ -80,6 +81,7 @@ from vikingbot.compile.store import CompileTaskStore
 from vikingbot.config.schema import SandboxBackend, SandboxMode, SessionKey
 from vikingbot.openviking_mount.ov_server import VikingClient
 from vikingbot.providers.base import LLMProvider, LLMResponse, LLMStreamEvent
+from vikingbot.providers.vlm_adapter import VLMProviderAdapter
 from vikingbot.sandbox import SandboxManager
 from vikingbot.sandbox.base import SandboxBackend as WorkspaceSandbox
 
@@ -510,12 +512,18 @@ class BotCompileService:
         connection: Mapping[str, Any],
     ) -> SanitizedCompileRequest:
         args = request.args or {}
-        if args.keys() - {"changes"}:
+        if args.keys() - {"changes", "model_name"}:
             raise CompileFailure(
                 "INVALID_ARGUMENT",
                 "VikingBot Compile does not implement provider-specific args.",
                 stage="queued",
             )
+        model_name = args.get("model_name")
+        if "model_name" in args and (
+            not isinstance(model_name, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", model_name)
+        ):
+            raise CompileFailure("INVALID_ARGUMENT", "Invalid args.model_name.", stage="queued")
         changes = args.get("changes")
         if changes is not None:
             valid = (
@@ -618,6 +626,7 @@ class BotCompileService:
                 "to": target,
                 "instruction": instruction or DEFAULT_COMPILE_INSTRUCTION,
                 "skill": canonical_skill,
+                "model_name": model_name,
                 "changes": changes,
             }
         )
@@ -732,8 +741,21 @@ class BotCompileService:
             await self._acquire_execution_slot(task_lock)
             acquired = True
 
+            override = None
             try:
-                await self._execute_task(task_id, request, connection)
+                provider = self.agent_loop.provider
+                if request.model_name is not None:
+                    if not isinstance(provider, VLMProviderAdapter):
+                        raise CompileFailure(
+                            "INVALID_ARGUMENT",
+                            "Compile model_name requires an Ark provider.",
+                            stage="agent",
+                        )
+                    try:
+                        override = provider.for_compile_model(request.model_name)
+                    except ValueError as exc:
+                        raise CompileFailure("INVALID_ARGUMENT", str(exc), stage="agent") from exc
+                await self._execute_task(task_id, request, connection, override or provider)
             except CompileFailure as exc:
                 await self._fail(task_id, exc)
             except Exception as exc:
@@ -742,6 +764,9 @@ class BotCompileService:
                 stage = task.stage if task else "agent"
                 code = self._unexpected_error_code(exc, stage=stage)
                 await self._fail(task_id, CompileFailure(code, str(exc), stage=stage))
+            finally:
+                if override is not None:
+                    override.close()
         finally:
             if acquired:
                 self._semaphore.release()
@@ -753,6 +778,7 @@ class BotCompileService:
         task_id: str,
         request: SanitizedCompileRequest,
         connection: dict[str, Any],
+        provider: LLMProvider,
     ) -> None:
         snapshot = (request.changes or {}).get("skill_snapshot")
         if snapshot is not None:
@@ -763,6 +789,7 @@ class BotCompileService:
             # Task-local connection follows existing parent, child and tool client propagation.
             connection = {**connection, "skill_snapshot": snapshot}
         target_type = classify_uri(request.to).context_type
+        model = request.model_name or self.agent_loop.model
         session_key = SessionKey(type="compile", channel_id=task_id, chat_id=task_id)
         task_config = self.config.model_copy(
             update={
@@ -834,9 +861,9 @@ class BotCompileService:
                 await self._set_state(task_id, status="running", stage="agent")
                 loop = AgentLoop(
                     bus=self.agent_loop.bus,
-                    provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
+                    provider=_CompileProvider(provider, self._model_slots),
                     workspace=workspace,
-                    model=self.agent_loop.model,
+                    model=model,
                     temperature=self.agent_loop.temperature,
                     max_iterations=self.limits.simple_agent_iterations,
                     sandbox_manager=sandbox_manager,
@@ -880,9 +907,9 @@ class BotCompileService:
                     if focused_loop is None:
                         focused_loop = AgentLoop(
                             bus=self.agent_loop.bus,
-                            provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
+                            provider=_CompileProvider(provider, self._model_slots),
                             workspace=workspace,
-                            model=self.agent_loop.model,
+                            model=model,
                             temperature=self.agent_loop.temperature,
                             sandbox_manager=sandbox_manager,
                             config=task_config,
@@ -899,6 +926,7 @@ class BotCompileService:
                     skill_text=skill_text,
                     source_files=source_files,
                     usage=agent_usage,
+                    provider=provider,
                     agent_runner=run_focused_agent,
                     tool_context=ToolContext(
                         session_key=session_key, openviking_connection=connection
@@ -924,9 +952,9 @@ class BotCompileService:
 
             request_loop = AgentLoop(
                 bus=self.agent_loop.bus,
-                provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
+                provider=_CompileProvider(provider, self._model_slots),
                 workspace=workspace,
-                model=self.agent_loop.model,
+                model=model,
                 temperature=self.agent_loop.temperature,
                 max_iterations=self.limits.agent_iterations,
                 memory_window=self.agent_loop.memory_window,
@@ -1103,6 +1131,7 @@ class BotCompileService:
         skill_text,
         source_files,
         usage,
+        provider=None,
         agent_runner=None,
         tool_context=None,
     ) -> bool:
@@ -1116,8 +1145,8 @@ class BotCompileService:
         pipeline = Pipeline(
             client=client,
             sandbox=sandbox,
-            provider=_CompileProvider(self.agent_loop.provider, self._model_slots),
-            model=self.agent_loop.model,
+            provider=_CompileProvider(provider or self.agent_loop.provider, self._model_slots),
+            model=request.model_name or self.agent_loop.model,
             temperature=self.agent_loop.temperature,
             limits=self.limits,
             request=request,

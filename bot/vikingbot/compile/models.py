@@ -74,6 +74,7 @@ class SanitizedCompileRequest(BaseModel):
     to: str
     instruction: str
     skill: str
+    model_name: str | None = None
     # The OV service freezes the directory plan before submitting this execution.
     changes: dict[str, Any] | None = None
 

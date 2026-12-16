@@ -17,7 +17,7 @@ from loguru import logger
 
 from openviking.models.model_error import chat_finish_error, model_error_kind
 from openviking.models.vlm.backends.volcengine_vlm import build_volcengine_request_headers
-from openviking.models.vlm.base import ToolResultMediaMode, bind_vlm_usage_error
+from openviking.models.vlm.base import ToolResultMediaMode, VLMFactory, bind_vlm_usage_error
 from openviking.utils.message_format import tool_images_as_user_messages
 from openviking.utils.model_retry import effective_max_retries, retry_async
 from openviking.utils.multimodal import redact_image_data_urls
@@ -252,6 +252,18 @@ class VLMProviderAdapter(LLMProvider):
         self._vlm = vlm_instance
         self._default_model = default_model
         self._langfuse = langfuse_client or LangfuseClient.get_instance()
+
+    def for_compile_model(self, model: str) -> "VLMProviderAdapter":
+        """Use a task-owned Ark client, retaining the configured host and credential."""
+        if self._vlm.provider != "volcengine" or callable(
+            getattr(self._vlm, "stream_with_failover", None)
+        ):
+            raise ValueError("Compile model_name requires a single configured Ark credential.")
+        backend = VLMFactory.create({**self._vlm.config, "model": model})
+        return VLMProviderAdapter(backend, model, langfuse_client=self._langfuse)
+
+    def close(self) -> None:
+        self._vlm.close()
 
     async def chat(
         self,
